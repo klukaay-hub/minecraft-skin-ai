@@ -9,6 +9,7 @@ GTX 1660 Super friendly: Stable Diffusion 1.5 (fp16, ~2.5 GB VRAM),
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -117,6 +118,7 @@ class SkinApp(tk.Tk):
         self.minecraft_name = None
 
         self._build_ui()
+        self._refresh_storage_async()
         self.after(80, self._poll_queue)
         threading.Thread(target=self._startup_checks, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -226,6 +228,16 @@ class SkinApp(tk.Tk):
         self.device_var = tk.StringVar(value="")
         ttk.Label(left, textvariable=self.device_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
+        box_clean = ttk.LabelFrame(left, text="Место на диске")
+        box_clean.pack(fill="x", pady=(10, 0))
+        self.storage_var = tk.StringVar(value="Скачанные файлы: проверяю…")
+        ttk.Label(box_clean, textvariable=self.storage_var, style="Sub.TLabel").pack(anchor="w", padx=8, pady=(4, 2))
+        self.clean_btn = ttk.Button(box_clean, text="🗑  Удалить скачанные файлы (Python + модель)",
+                                    command=self._on_cleanup)
+        self.clean_btn.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(box_clean, text="Освобождает ~7 ГБ. При следующем запуске всё скачается заново.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 6))
+
         box_mc = ttk.LabelFrame(left, text="Minecraft: установить скин на аккаунт")
         box_mc.pack(fill="x", pady=(10, 0))
         row = ttk.Frame(box_mc)
@@ -237,6 +249,18 @@ class SkinApp(tk.Tk):
         self.mc_apply_btn.state(["disabled"])
         self.mc_var = tk.StringVar(value="Нужен Java-аккаунт с лицензией Minecraft.")
         ttk.Label(box_mc, textvariable=self.mc_var, style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 6))
+
+        # ---- Stages log (left column, expands) ----
+        box_stages = ttk.LabelFrame(left, text="Этапы генерации")
+        box_stages.pack(fill="both", expand=True, pady=(10, 0))
+        self.stages_text = tk.Text(box_stages, height=7, wrap="word",
+                                   bg="#14141f", fg="#cfcfe8",
+                                   font=("Consolas", 9), borderwidth=0,
+                                   highlightthickness=0)
+        self.stages_text.pack(fill="both", expand=True, padx=6, pady=6)
+        self.stages_text.configure(state="disabled")
+        self._stages_seen = set()
+        self._stages_log("Готово к работе. Этапы появятся здесь при загрузке и генерации.")
 
         # ---- Right column: previews ----
         right = ttk.Frame(main)
@@ -322,9 +346,35 @@ class SkinApp(tk.Tk):
             if not payload:
                 self.device_var.set("⚠ CUDA не найдена — генерация будет на CPU (медленно, 3–8 мин за скин).")
             self.gen_btn.state(["!disabled"])
+        elif kind == "stage":
+            code, text = payload
+            self._show_stage(code, text)
         elif kind == "device":
             if payload and payload != "CPU":
                 self.device_var.set("Видеокарта: %s — отлично, генерация на GPU (~10–30 сек)." % payload)
+        elif kind == "storage":
+            mb = payload
+            if mb >= 10:
+                self.storage_var.set("Скачанные файлы на диске: %.2f ГБ (Python + модель)" % (mb / 1024.0))
+            else:
+                self.storage_var.set("Скачанные файлы не найдены (при первом запуске скачаются ~7 ГБ)")
+        elif kind == "clean_confirm":
+            mb = payload
+            if mb < 1:
+                self.status_var.set("Нечего удалять: скачанные файлы не найдены.")
+            elif messagebox.askyesno(
+                APP_NAME,
+                "Удалить скачанные файлы (%.2f ГБ)?\n\n"
+                "Удалятся папки runtime (Python/PyTorch) и model. "
+                "Сам exe и папка skins останутся.\n"
+                "При следующем запуске приложение скачает всё заново (~7 ГБ, нужен интернет)." % (mb / 1024.0),
+            ):
+                self.status_var.set("Удаляю скачанные файлы…")
+                threading.Thread(target=self._cleanup_thread, args=(mb,), daemon=True).start()
+        elif kind == "cleaned":
+            self.storage_var.set("Скачанные файлы удалены — место на диске освобождено")
+            self.gen_btn.state(["disabled"])
+            self.status_var.set("Готово: Python и модель удалены. Перезапусти приложение — при следующем запуске всё скачается заново.")
         elif kind == "fatal":
             self.status_var.set(payload)
             messagebox.showerror(APP_NAME, payload + "\n\nПроверь интернет и попробуй запустить ещё раз.")
@@ -334,6 +384,7 @@ class SkinApp(tk.Tk):
             i, k, n = payload
             self.progress["value"] = 100.0 * k / max(n, 1)
             self.status_var.set("Генерация варианта %d… шаг %d/%d" % (i + 1, k, n))
+            self._show_step(i, k, n)
         elif kind == "var_done":
             self._load_preview(payload)
         elif kind == "gen_done":
@@ -380,8 +431,13 @@ class SkinApp(tk.Tk):
 
         self.busy = True
         self.gen_btn.state(["disabled"])
-        self.stop_btn.state(["!disabled"])
+        self.stop_btn.state(["disabled"])
         self.progress["value"] = 0
+        self._stages_clear()
+        self._stages_log("• Запускаю генератор: %s" % prompt[:80])
+        self._stages_log("• Параметры: шагов=%d, сила подсказки=%.1f, вариантов=%d, seed=%d"
+                         % (int(self.steps_var.get()), self.guidance_var.get(),
+                            int(self.count_var.get()), seed))
         self.status_var.set("Загружаю ИИ-модель на видеокарту (первый раз ~10 сек)…")
 
         args = [
@@ -416,7 +472,12 @@ class SkinApp(tk.Tk):
             line = line.strip()
             if not line:
                 continue
-            if line.startswith("READY"):
+            if line.startswith("STAGE"):
+                parts = line.split(None, 2)
+                code = parts[1] if len(parts) > 1 else ""
+                text = parts[2] if len(parts) > 2 else line
+                self.q.put(("stage", (code, text)))
+            elif line.startswith("READY"):
                 seen_ready = True
                 self.q.put(("gen_status", "Модель загружена, генерирую…"))
             elif line.startswith("VAR_DONE"):
@@ -471,7 +532,41 @@ class SkinApp(tk.Tk):
         if self.current_skins:
             self.save_btn.state(["!disabled"])
             self.status_var.set("Готово! Выбери вариант кликом и сохрани PNG 64×64.")
+            self._stages_log("✓ Готово: сгенерировано вариантов — %d. Выбери вариант кликом." % len([s for s in self.current_skins if s]))
         self.progress["value"] = 100 if self.current_skins else self.progress["value"]
+
+    # ------------------------------------------------------------- stages log
+    def _stages_log(self, text):
+        try:
+            self.stages_text.configure(state="normal")
+            self.stages_text.insert("end", text + "\n")
+            self.stages_text.see("end")
+            self.stages_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _stages_clear(self):
+        try:
+            self.stages_text.configure(state="normal")
+            self.stages_text.delete("1.0", "end")
+            self.stages_text.configure(state="disabled")
+        except Exception:
+            pass
+        self._stages_seen = set()
+
+    def _show_stage(self, code, text):
+        self.status_var.set(text)
+        marker = "✓ " if code in ("runtime", "device", "model_ready",
+                                  "variant_done", "all_done") else "• "
+        self._stages_log(marker + text)
+
+    def _show_step(self, i, k, n):
+        key = "diffusion_%d" % i
+        if key not in self._stages_seen:
+            self._stages_seen.add(key)
+            self._stages_log("• Диффузия (вариант %d): шаги 1…%d" % (i + 1, n))
+        if k == n:
+            self._stages_log("✓ Диффузия варианта %d завершена (%d/%d шагов)" % (i + 1, k, n))
 
     # ------------------------------------------------------------- previews
     def _clear_previews(self):
@@ -524,6 +619,46 @@ class SkinApp(tk.Tk):
         self.status_var.set("Выбран вариант %d. Нажми «Сохранить скин»." % (idx + 1))
 
     # ------------------------------------------------------------ save / mc
+    def _storage_size_mb(self):
+        total = 0
+        for sub in ("runtime", "model"):
+            base = self.root_path / sub
+            if base.exists():
+                for p in base.rglob("*"):
+                    if p.is_file():
+                        try:
+                            total += p.stat().st_size
+                        except OSError:
+                            pass
+        return total / 1024.0 / 1024.0
+
+    def _refresh_storage_async(self):
+        def _run():
+            self.q.put(("storage", self._storage_size_mb()))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_cleanup(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить», затем удаляй файлы.")
+            return
+        self.status_var.set("Считаю размер скачанных файлов…")
+
+        def _run():
+            self.q.put(("clean_confirm", self._storage_size_mb()))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _cleanup_thread(self, freed_mb):
+        for sub in ("runtime", "model"):
+            target = self.root_path / sub
+            try:
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+            except Exception:
+                pass
+        self.q.put(("cleaned", freed_mb))
+
     def _on_save(self):
         if not self.current_skins or self.selected >= len(self.current_skins):
             return

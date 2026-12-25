@@ -4,6 +4,7 @@ folder (pylibs), so the exe itself stays small.
 
 Stdout protocol (one message per line):
   CHECK_TORCH <ver> / CHECK_CUDA <True|False> / CHECK_DEVICE <name>
+  STAGE <code> <free text...>   (human-readable generation phases for the UI log)
   READY
   VAR <i>
   STEP <i> <k> <n>
@@ -60,6 +61,7 @@ def worker_main(argv):
         else:
             _log("CHECK_DEVICE", "CPU")
 
+        _log("STAGE", "runtime", "Библиотеки ИИ загружены (PyTorch %s)" % torch.__version__)
         if args.check:
             _log("DONE")
             return 0
@@ -67,6 +69,7 @@ def worker_main(argv):
         from diffusers import StableDiffusionPipeline
         from skinlib import generated_to_skin
 
+        _log("STAGE", "device", "Устройство: %s" % ("CUDA (GPU)" if cuda_ok else "CPU"))
         if cuda_ok:
             device = "cuda"
             dtype = torch.float16
@@ -74,6 +77,7 @@ def worker_main(argv):
             device = "cpu"
             dtype = torch.float32
 
+        _log("STAGE", "model_load", "Загружаю обученную модель скинов на %s…" % ("видеокарту" if cuda_ok else "CPU"))
         pipe = StableDiffusionPipeline.from_pretrained(
             args.model,
             torch_dtype=dtype,
@@ -82,6 +86,7 @@ def worker_main(argv):
             safety_checker=None,
             feature_extractor=None,
         )
+        _log("STAGE", "model_to_device", "Переношу модель на %s…" % ("GPU" if cuda_ok else "CPU"))
         pipe.to(device)
         try:
             pipe.enable_attention_slicing()
@@ -99,12 +104,16 @@ def worker_main(argv):
         os.makedirs(args.outdir, exist_ok=True)
         negative = "blurry, noisy, deformed, low quality, messy, gradient, smooth shading, blurry pixels"
 
+        _log("STAGE", "model_ready", "Модель готова. Устройство: %s" % ("GPU" if cuda_ok else "CPU"))
         _log("READY")
 
         for i in range(args.count):
+            _log("STAGE", "variant_start", "Вариант %d из %d — начинаю" % (i + 1, args.count))
             _log("VAR", i)
             seed_i = int(args.seed) + i
             gen = torch.Generator(device=device).manual_seed(seed_i)
+
+            _log("STAGE", "encode_prompt", "Кодирую описание: %s" % args.prompt[:80])
 
             def _cb(*cb_args, _i=i):
                 step = cb_args[0] if cb_args else 0
@@ -116,6 +125,7 @@ def worker_main(argv):
                     k = args.steps
                 _log("STEP", _i, k, args.steps)
 
+            _log("STAGE", "diffusion_start", "Диффузия: %d шагов (вариант %d)" % (args.steps, i + 1))
             result = pipe(
                 prompt=args.prompt,
                 negative_prompt=negative,
@@ -126,17 +136,22 @@ def worker_main(argv):
                 generator=gen,
                 callback=_cb,
             )
+            _log("STAGE", "decode", "Декодирую картинку 768×768…")
             raw = result.images[0].convert("RGB")
+            _log("STAGE", "extract", "Вырезаю скин 64×64 и конвертирую в современный формат…")
             skin = generated_to_skin(raw)
 
             raw_path = os.path.join(args.outdir, "gen_%d.png" % i)
             skin_path = os.path.join(args.outdir, "skin_%d.png" % i)
+            _log("STAGE", "save", "Сохраняю вариант %d…" % (i + 1))
             raw.save(raw_path)
             skin.save(skin_path)
+            _log("STAGE", "variant_done", "Вариант %d готов" % (i + 1))
             _log("VAR_DONE", i)
             if device == "cuda":
                 torch.cuda.empty_cache()
 
+        _log("STAGE", "all_done", "Все варианты готовы")
         _log("DONE")
         return 0
     except Exception as exc:  # noqa: BLE001
