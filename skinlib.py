@@ -27,7 +27,7 @@ CLASSIC = {
         "left": (16, 8, 8, 8), "back": (24, 8, 8, 8),
     },
     "torso": {
-        "top": (20, 16, 8, 4), "bottom": (20, 28, 8, 4),
+        "top": (20, 16, 8, 4), "bottom": (28, 16, 8, 4),
         "right": (16, 20, 4, 12), "front": (20, 20, 8, 12),
         "left": (28, 20, 4, 12), "back": (32, 20, 8, 12),
     },
@@ -52,9 +52,9 @@ MODERN_HEAD = {
     "left": (16, 8, 8, 8), "back": (24, 8, 8, 8),
 }
 MODERN_TORSO = {
-    "top": (20, 16, 8, 4), "bottom": (20, 28, 8, 4),
-    "right": (18, 20, 4, 12), "front": (20, 20, 8, 12),
-    "left": (32, 20, 4, 12), "back": (40, 20, 8, 12),
+    "top": (20, 16, 8, 4), "bottom": (28, 16, 8, 4),
+    "right": (16, 20, 4, 12), "front": (20, 20, 8, 12),
+    "left": (28, 20, 4, 12), "back": (32, 20, 8, 12),
 }
 MODERN_RIGHT_ARM = {
     "top": (44, 16, 4, 4), "bottom": (48, 16, 4, 4),
@@ -199,10 +199,15 @@ def render_front_preview(skin64: Image.Image, scale: int = 10) -> Image.Image:
     HEAD_FRONT = (8, 8, 8, 8)
     HEAD_HAT_FRONT = (40, 8, 8, 8)
     TORSO_FRONT = (20, 20, 8, 12)
+    TORSO_JACKET_FRONT = (20, 36, 8, 12)
     R_ARM_FRONT = (44, 20, 4, 12)
+    R_ARM_SLEEVE_FRONT = (44, 36, 4, 12)
     L_ARM_FRONT = (36, 52, 4, 12)
+    L_ARM_SLEEVE_FRONT = (52, 52, 4, 12)
     R_LEG_FRONT = (4, 20, 4, 12)
+    R_LEG_PANTS_FRONT = (4, 36, 4, 12)
     L_LEG_FRONT = (20, 52, 4, 12)
+    L_LEG_PANTS_FRONT = (4, 52, 4, 12)
 
     # Canvas in skin-pixel units: width 16 (arm+torso+arm), height 32 (head+torso+legs)
     canvas = Image.new("RGBA", (16 * scale, 32 * scale), (0, 0, 0, 0))
@@ -212,19 +217,24 @@ def render_front_preview(skin64: Image.Image, scale: int = 10) -> Image.Image:
         return skin64.crop((x, y, x + w, y + h)).resize((w * scale, h * scale), Image.NEAREST)
 
     def place(rect, dx, dy):
-        canvas.paste(face(rect), (dx * scale, dy * scale), face(rect))
+        tile = face(rect)
+        canvas.paste(tile, (dx * scale, dy * scale), tile)
 
-    place(R_ARM_FRONT, 0, 8)    # right arm: x0..4, y8..20 (below head level)
-    place(TORSO_FRONT, 4, 8)    # torso:   x4..12, y8..20
-    place(L_ARM_FRONT, 12, 8)   # left arm: x12..16
-    place(HEAD_FRONT, 4, 0)     # head:    x4..12, y0..8
-    # hat layer over head front
-    hat = face(HEAD_HAT_FRONT)
-    head_img = canvas.crop((4 * scale, 0, 12 * scale, 8 * scale))
-    head_img.alpha_composite(hat)
-    canvas.paste(head_img, (4 * scale, 0), head_img)
-    place(R_LEG_FRONT, 4, 20)   # legs: y20..32
-    place(L_LEG_FRONT, 8, 20)
+    def place_over(base_rect, over_rect, dx, dy):
+        # Base front, then its second-layer front composited on top.
+        place(base_rect, dx, dy)
+        x0, y0 = dx * scale, dy * scale
+        w, h = base_rect[2] * scale, base_rect[3] * scale
+        region = canvas.crop((x0, y0, x0 + w, y0 + h))
+        region.alpha_composite(face(over_rect))
+        canvas.paste(region, (x0, y0), region)
+
+    place_over(R_ARM_FRONT, R_ARM_SLEEVE_FRONT, 0, 8)   # right arm: x0..4, y8..20
+    place_over(TORSO_FRONT, TORSO_JACKET_FRONT, 4, 8)   # torso:   x4..12, y8..20
+    place_over(L_ARM_FRONT, L_ARM_SLEEVE_FRONT, 12, 8)  # left arm: x12..16
+    place_over(HEAD_FRONT, HEAD_HAT_FRONT, 4, 0)        # head:    x4..12, y0..8
+    place_over(R_LEG_FRONT, R_LEG_PANTS_FRONT, 4, 20)   # legs: y20..32
+    place_over(L_LEG_FRONT, L_LEG_PANTS_FRONT, 8, 20)
     return canvas
 
 
@@ -323,3 +333,219 @@ def composite_edit(original_modern, edited_modern, mask64x32):
     out = orig.copy()
     out[m] = edit[m]
     return Image.fromarray(out, "RGBA")
+
+
+# ---------------------------------------------------------------------------
+# Second layer (overlay): hat / jacket / sleeves / pants as own algorithm.
+# The diffusion model was trained on classic skins and only emits the base
+# layer, so the overlay is built procedurally from the base skin itself:
+# edge detection on the base texture -> slightly darker/shaded outline pixels
+# placed on the matching overlay faces, expanded by 0 (tight) to 2 px.
+# This gives hats, jackets, sleeves and pants that actually render in-game
+# (Minecraft shows the second layer when the player enables it) without any
+# extra model weights.
+# ---------------------------------------------------------------------------
+
+# Modern second-layer (overlay) rectangles: part -> face -> (x, y, w, h)
+MODERN_HEAD_HAT = {
+    "top": (40, 0, 8, 8), "bottom": (32, 0, 8, 8),
+    "right": (32, 8, 8, 8), "front": (40, 8, 8, 8),
+    "left": (48, 8, 8, 8), "back": (56, 8, 8, 8),
+}
+MODERN_TORSO_JACKET = {
+    "top": (20, 32, 8, 4), "bottom": (28, 32, 8, 4),
+    "right": (16, 36, 4, 12), "front": (20, 36, 8, 12),
+    "left": (28, 36, 4, 12), "back": (32, 36, 8, 12),
+}
+MODERN_RIGHT_ARM_SLEEVE = {
+    "top": (44, 32, 4, 4), "bottom": (48, 32, 4, 4),
+    "right": (40, 36, 4, 12), "front": (44, 36, 4, 12),
+    "left": (48, 36, 4, 12), "back": (52, 36, 4, 12),
+}
+MODERN_RIGHT_LEG_PANTS = {
+    "top": (4, 32, 4, 4), "bottom": (8, 32, 4, 4),
+    "right": (0, 36, 4, 12), "front": (4, 36, 4, 12),
+    "left": (8, 36, 4, 12), "back": (12, 36, 4, 12),
+}
+# Left leg overlay block is (0..15, 48..63); left arm sleeve block is (48..63, 48..63).
+MODERN_LEFT_LEG_PANTS = {
+    "top": (4, 48, 4, 4), "bottom": (8, 48, 4, 4),
+    "right": (0, 52, 4, 12), "front": (4, 52, 4, 12),
+    "left": (8, 52, 4, 12), "back": (12, 52, 4, 12),
+}
+MODERN_LEFT_ARM_SLEEVE = {
+    "top": (52, 48, 4, 4), "bottom": (56, 48, 4, 4),
+    "right": (48, 52, 4, 12), "front": (52, 52, 4, 12),
+    "left": (56, 52, 4, 12), "back": (60, 52, 4, 12),
+}
+
+OVERLAY_PARTS = {
+    "head": (MODERN_HEAD, MODERN_HEAD_HAT),
+    "torso": (MODERN_TORSO, MODERN_TORSO_JACKET),
+    "right_arm": (MODERN_RIGHT_ARM, MODERN_RIGHT_ARM_SLEEVE),
+    "right_leg": (MODERN_RIGHT_LEG, MODERN_RIGHT_LEG_PANTS),
+    "left_arm": (MODERN_LEFT_ARM, MODERN_LEFT_ARM_SLEEVE),
+    "left_leg": (MODERN_LEFT_LEG, MODERN_LEFT_LEG_PANTS),
+}
+
+# Base face -> overlay face of the same orientation (identity, kept explicit).
+_OVERLAY_FACE = {f: f for f in FACES}
+
+
+def _shade_pixel(px, factor):
+    r, g, b, a = px
+    return (max(0, min(255, int(r * factor))),
+            max(0, min(255, int(g * factor))),
+            max(0, min(255, int(b * factor))), 255)
+
+
+def build_second_layer(skin64, expand=1, shade=0.82, parts=("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg")):
+    """Build a second-layer overlay for a modern 64x64 skin.
+
+    For each requested part, base-texture edges (where a pixel differs from
+    its right/bottom neighbour) are traced onto the matching overlay faces,
+    darkened by `shade`, and dilated by `expand` pixels (0 = outline only,
+    1 = outline + inner fill, 2 = chunky). Hat/jacket/sleeve/pants then show
+    in-game when the player enables the second layer. Returns a NEW skin;
+    the base layer pixels of the input are never modified.
+    """
+    img = skin64.convert("RGBA")
+    arr = np.array(img)
+    expand = max(0, min(2, int(expand)))
+    for part in parts:
+        if part not in OVERLAY_PARTS:
+            continue
+        base_map, over_map = OVERLAY_PARTS[part]
+        for face in FACES:
+            bx, by, bw, bh = base_map[face]
+            ox, oy, ow, oh = over_map[_OVERLAY_FACE[face]]
+            face_px = arr[by:by + bh, bx:bx + bw]
+            # Edge mask inside this face: differs from right or bottom neighbour.
+            edge = np.zeros((bh, bw), dtype=bool)
+            if bw > 1:
+                d = np.abs(face_px[:, :-1, :3].astype(int) - face_px[:, 1:, :3].astype(int)).sum(axis=2)
+                edge[:, :-1] |= d > 24
+                edge[:, 1:] |= d > 24
+            if bh > 1:
+                d = np.abs(face_px[:-1, :, :3].astype(int) - face_px[1:, :, :3].astype(int)).sum(axis=2)
+                edge[:-1, :] |= d > 24
+                edge[1:, :] |= d > 24
+            # Fallback for flat/uniform faces: outline the face border so a
+            # solid-colour skin still gets a visible overlay contour instead
+            # of an empty second layer.
+            if not edge.any():
+                edge[0, :] = True
+                edge[-1, :] = True
+                edge[:, 0] = True
+                edge[:, -1] = True
+            # Dilate edges by `expand` (keeps the overlay inside the face).
+            m = edge.copy()
+            for _ in range(expand):
+                dil = m.copy()
+                dil[1:, :] |= m[:-1, :]
+                dil[:-1, :] |= m[1:, :]
+                dil[:, 1:] |= m[:, :-1]
+                dil[:, :-1] |= m[:, 1:]
+                m = dil
+            # Write shaded base colours into the overlay face.
+            sub = arr[oy:oy + oh, ox:ox + ow].copy()
+            for yy in range(oh):
+                for xx in range(ow):
+                    if m[yy, xx]:
+                        sub[yy, xx] = _shade_pixel(tuple(face_px[yy, xx]), shade)
+            arr[oy:oy + oh, ox:ox + ow] = sub
+    return Image.fromarray(arr, "RGBA")
+
+
+def clear_second_layer(skin64, parts=("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg")):
+    """Make the requested overlay areas fully transparent (base untouched)."""
+    img = skin64.convert("RGBA")
+    arr = np.asarray(img).copy()
+    for part in parts:
+        if part not in OVERLAY_PARTS:
+            continue
+        _, over_map = OVERLAY_PARTS[part]
+        for face in FACES:
+            ox, oy, ow, oh = over_map[face]
+            arr[oy:oy + oh, ox:ox + ow, 3] = 0
+    return Image.fromarray(arr, "RGBA")
+
+
+def has_second_layer(skin64):
+    """True if any overlay pixel is opaque."""
+    arr = np.asarray(skin64.convert("RGBA"))
+    for part in OVERLAY_PARTS.values():
+        for (x, y, w, h) in part[1].values():
+            if (arr[y:y + h, x:x + w, 3] > 0).any():
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Merge several skins into one: take chosen parts from different sources.
+# Parts are taken in modern layout; left limbs follow the right limb choice
+# unless an explicit left part is given (then that exact modern left limb,
+# mirrored appropriately by the caller, is used as-is).
+# ---------------------------------------------------------------------------
+
+MODERN_PARTS = {
+    "head": MODERN_HEAD,
+    "torso": MODERN_TORSO,
+    "right_arm": MODERN_RIGHT_ARM,
+    "right_leg": MODERN_RIGHT_LEG,
+    "left_arm": MODERN_LEFT_ARM,
+    "left_leg": MODERN_LEFT_LEG,
+}
+
+# modern part -> (classic-side source part for mirroring when needed)
+_MIRROR_FACE = {"front": "front", "back": "back", "left": "right", "right": "left",
+                "top": "top", "bottom": "bottom"}
+
+
+def _copy_part(src, part, dst, flip=False):
+    mapping = MODERN_PARTS[part]
+    for face in FACES:
+        _paste(src, mapping[face], dst, mapping[face], flip=flip)
+
+
+def merge_skins(base, donors):
+    """Merge skins into one. `donors` maps part name -> skin image (or None).
+
+    Rules:
+      * base provides every part by default (including its second layer).
+      * donor part replaces that part of the base, second layer included
+        (overlay faces are copied too; transparent overlay in the donor
+        clears the base overlay for that part).
+      * 'right_arm'/'right_leg' donors also mirror onto the left limb
+        (flipped) unless an explicit 'left_arm'/'left_leg' donor is given.
+      * 'head' donor likewise brings its hat layer.
+    Returns a new modern 64x64 RGBA image.
+    """
+    out = base.convert("RGBA").copy()
+    # First copy right limbs + mirrors, then explicit left limbs override.
+    order = ["head", "torso", "right_leg", "right_arm", "left_leg", "left_arm"]
+    for part in order:
+        donor = donors.get(part)
+        if donor is None:
+            continue
+        donor = donor.convert("RGBA")
+        _copy_part(donor, part, out, flip=False)
+        # copy overlay of that part too (same face names)
+        if part in OVERLAY_PARTS:
+            over = OVERLAY_PARTS[part][1]
+            for face in FACES:
+                _paste(donor, over[face], out, over[face])
+        if part == "right_arm" and donors.get("left_arm") is None:
+            # mirror donor right arm onto base left arm (flipped faces)
+            for face in FACES:
+                _paste(donor, MODERN_RIGHT_ARM[_MIRROR_FACE[face]], out,
+                       MODERN_LEFT_ARM[face], flip=True)
+                _paste(donor, MODERN_RIGHT_ARM_SLEEVE[_MIRROR_FACE[face]], out,
+                       MODERN_LEFT_ARM_SLEEVE[face], flip=True)
+        if part == "right_leg" and donors.get("left_leg") is None:
+            for face in FACES:
+                _paste(donor, MODERN_RIGHT_LEG[_MIRROR_FACE[face]], out,
+                       MODERN_LEFT_LEG[face], flip=True)
+                _paste(donor, MODERN_RIGHT_LEG_PANTS[_MIRROR_FACE[face]], out,
+                       MODERN_LEFT_LEG_PANTS[face], flip=True)
+    return out

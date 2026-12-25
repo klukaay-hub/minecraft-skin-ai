@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -132,8 +132,8 @@ class SkinApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("%s %s" % (APP_NAME, APP_VERSION))
-        self.geometry("980x660")
-        self.minsize(860, 560)
+        self.geometry("1000x800")
+        self.minsize(900, 640)
         self.configure(bg="#1e1e2e")
 
         self.root_path = app_root()
@@ -363,6 +363,59 @@ class SkinApp(tk.Tk):
         self.edit_btn = ttk.Button(box_edit, text="✏  Изменить отмеченную область по описанию",
                                    style="Accent.TButton", command=self._on_edit_generate)
         self.edit_btn.pack(fill="x", padx=8, pady=(2, 8))
+
+        # ---- Second layer (overlay) built from the base skin ----
+        box_over = ttk.LabelFrame(right, text="Второй слой (шапка / куртка / рукава / штаны) — своим алгоритмом, без модели")
+        box_over.pack(fill="x", pady=(8, 0))
+        row_over1 = ttk.Frame(box_over)
+        row_over1.pack(fill="x", padx=8, pady=(6, 2))
+        ttk.Label(row_over1, text="Толщина контура:").pack(side="left")
+        self.over_expand_var = tk.IntVar(value=1)
+        for _v, _lbl in ((0, "тонкий"), (1, "средний"), (2, "толстый")):
+            ttk.Radiobutton(row_over1, text=_lbl, variable=self.over_expand_var, value=_v).pack(side="left", padx=3)
+        ttk.Label(row_over1, text="Тень:").pack(side="left", padx=(10, 2))
+        self.over_shade_var = tk.DoubleVar(value=0.82)
+        ttk.Scale(row_over1, from_=0.5, to=1.0, variable=self.over_shade_var,
+                  orient="horizontal", length=90).pack(side="left")
+        row_over2 = ttk.Frame(box_over)
+        row_over2.pack(fill="x", padx=8, pady=(2, 2))
+        ttk.Label(row_over2, text="Части:").pack(side="left", padx=(0, 4))
+        self.over_parts = {}
+        for _lbl, _part in (("Голова", "head"), ("Торс", "torso"), ("Руки", "arms"), ("Ноги", "legs")):
+            _v = tk.BooleanVar(value=True)
+            self.over_parts[_part] = _v
+            ttk.Checkbutton(row_over2, text=_lbl, variable=_v).pack(side="left", padx=3)
+        row_over3 = ttk.Frame(box_over)
+        row_over3.pack(fill="x", padx=8, pady=(2, 4))
+        ttk.Button(row_over3, text="Построить второй слой",
+                   command=self._on_build_overlay).pack(side="left")
+        ttk.Button(row_over3, text="Убрать второй слой",
+                   command=self._on_clear_overlay).pack(side="left", padx=6)
+        ttk.Label(box_over, text="Работает на выбранном/сгенерированном скине или на загруженном в редакторе выше. "
+                                 "В игре второй слой включается в настройках скина.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 6))
+
+        # ---- Merge several skins into one ----
+        box_merge = ttk.LabelFrame(right, text="Объединить скины: собрать один из частей разных скинов")
+        box_merge.pack(fill="x", pady=(8, 0))
+        ttk.Label(box_merge, text="База — текущий выбранный скин (или загруженный в редакторе). "
+                                  "Для частей ниже выбери файлы-доноры; пустое поле = оставить от базы.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(6, 2))
+        self.merge_vars = {}
+        for _lbl, _part in (("Голова", "head"), ("Торс", "torso"), ("Правая рука", "right_arm"),
+                            ("Левая рука", "left_arm"), ("Правая нога", "right_leg"), ("Левая нога", "left_leg")):
+            _row = ttk.Frame(box_merge)
+            _row.pack(fill="x", padx=8, pady=1)
+            ttk.Label(_row, text=_lbl + ":", width=13).pack(side="left")
+            _v = tk.StringVar(value="")
+            self.merge_vars[_part] = _v
+            ttk.Entry(_row, textvariable=_v).pack(side="left", fill="x", expand=True, padx=4)
+            ttk.Button(_row, text="Файл…",
+                       command=lambda pp=_part: self._on_merge_pick(pp)).pack(side="left")
+            ttk.Button(_row, text="✕",
+                       command=lambda pp=_part: self.merge_vars[pp].set("")).pack(side="left", padx=(4, 0))
+        ttk.Button(box_merge, text="Собрать объединённый скин",
+                   style="Accent.TButton", command=self._on_merge_build).pack(fill="x", padx=8, pady=(6, 8))
 
         bottom = ttk.Frame(main)
         bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
@@ -1067,6 +1120,164 @@ class SkinApp(tk.Tk):
             self.status_var.set("Скин сохранён: %s" % dest)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_NAME, "Не удалось сохранить: %s" % exc)
+
+    # ------------------------------------------------- second layer / merge
+    def _current_skin_image(self):
+        """Skin used by overlay/merge: editor skin first, then selected variant."""
+        from PIL import Image
+
+        if getattr(self, "_edit_skin_path", None):
+            try:
+                skin = Image.open(self._edit_skin_path).convert("RGBA")
+                if skin.size == (64, 32):
+                    from skinlib import classic_to_modern
+                    skin = classic_to_modern(skin)
+                if skin.size == (64, 64):
+                    return skin
+            except Exception:
+                pass
+        if self.current_skins and 0 <= self.selected < len(self.current_skins):
+            item = self.current_skins[self.selected]
+            if item:
+                try:
+                    return Image.open(item[0]).convert("RGBA")
+                except Exception:
+                    pass
+        return None
+
+    def _show_result_skin(self, skin, label):
+        """Save a processed skin under skins/, show it as the selected variant."""
+        from PIL import Image, ImageTk
+        from skinlib import render_front_preview
+
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        # result_ prefix: next generation only deletes skin_*.png / gen_*.png,
+        # so a built overlay / merged skin stays on disk until the user saves it.
+        path = outdir / ("result_%s.png" % stamp)
+        skin.convert("RGBA").save(path)
+        preview = render_front_preview(skin, scale=9)
+        photo = ImageTk.PhotoImage(preview)
+        self._img_refs = [photo]
+        self.current_skins = [(str(path), preview)]
+        self.selected = 0
+        self._clear_previews()
+        lbl = tk.Label(self.preview_frame, image=photo, bg="#1e1e2e", cursor="hand2",
+                       highlightthickness=2, highlightbackground="#8be9a8")
+        lbl.grid(row=0, column=0, padx=6, pady=6, sticky="n")
+        lbl.bind("<Button-1>", lambda e: self._select_variant(0))
+        self.preview_labels = [(0, lbl)]
+        self.save_btn.state(["!disabled"])
+        try:
+            self._edit_load_skin(str(path))
+        except Exception:
+            pass
+        self.status_var.set(label)
+        self._stages_log("✓ " + label)
+
+    def _overlay_parts(self):
+        parts = []
+        if self.over_parts["head"].get():
+            parts.append("head")
+        if self.over_parts["torso"].get():
+            parts.append("torso")
+        if self.over_parts["arms"].get():
+            parts.extend(["right_arm", "left_arm"])
+        if self.over_parts["legs"].get():
+            parts.extend(["right_leg", "left_leg"])
+        return tuple(parts)
+
+    def _on_build_overlay(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
+        skin = self._current_skin_image()
+        if skin is None:
+            messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин или загрузи готовый PNG в редакторе выше.")
+            return
+        parts = self._overlay_parts()
+        if not parts:
+            messagebox.showwarning(APP_NAME, "Отметь хотя бы одну часть: голову, торс, руки или ноги.")
+            return
+        try:
+            from skinlib import build_second_layer
+            result = build_second_layer(
+                skin,
+                expand=int(self.over_expand_var.get()),
+                shade=float(self.over_shade_var.get()),
+                parts=parts,
+            )
+            self._show_result_skin(result, "Второй слой построен своим алгоритмом: контур по деталям основы, затемнённая тень. Сохрани PNG и включи второй слой в настройках скина в игре.")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, "Не удалось построить второй слой: %s" % exc)
+
+    def _on_clear_overlay(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
+        skin = self._current_skin_image()
+        if skin is None:
+            messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин или загрузи готовый PNG в редакторе выше.")
+            return
+        parts = self._overlay_parts()
+        if not parts:
+            messagebox.showwarning(APP_NAME, "Отметь хотя бы одну часть: голову, торс, руки или ноги.")
+            return
+        try:
+            from skinlib import clear_second_layer
+            result = clear_second_layer(skin, parts=parts)
+            self._show_result_skin(result, "Второй слой убран для выбранных частей; основа скина не изменилась.")
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, "Не удалось убрать второй слой: %s" % exc)
+
+    def _on_merge_pick(self, part):
+        chosen = filedialog.askopenfilename(
+            title="Выбери скин-донор (%s)" % part,
+            filetypes=[("PNG скины", "*.png"), ("Все файлы", "*.*")],
+        )
+        if chosen:
+            self.merge_vars[part].set(chosen)
+
+    def _load_skin_for_merge(self, path):
+        from PIL import Image
+        from skinlib import classic_to_modern
+
+        skin = Image.open(str(path)).convert("RGBA")
+        if skin.size == (64, 32):
+            skin = classic_to_modern(skin)
+        if skin.size != (64, 64):
+            raise ValueError("нужен скин 64×64 или 64×32, а этот файл %dx%d" % skin.size)
+        return skin
+
+    def _on_merge_build(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
+        base = self._current_skin_image()
+        if base is None:
+            messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин или загрузи базовый PNG в редакторе выше.")
+            return
+        donors = {}
+        for part, var in self.merge_vars.items():
+            chosen = var.get().strip()
+            if not chosen:
+                continue
+            try:
+                donors[part] = self._load_skin_for_merge(chosen)
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror(APP_NAME, "Не удалось открыть донора части «%s»:\n%s" % (part, exc))
+                return
+        if not donors:
+            messagebox.showwarning(APP_NAME, "Выбери хотя бы одного донора: укажи файл рядом с нужной частью тела.")
+            return
+        try:
+            from skinlib import merge_skins
+            result = merge_skins(base, donors)
+            names = ", ".join(sorted(donors))
+            self._show_result_skin(result, "Объединённый скин собран. Заменённые части: %s. Теперь сохрани PNG." % names)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, "Не удалось объединить скины: %s" % exc)
 
     def _on_open_folder(self):
         folder = self.root_path / "skins"
