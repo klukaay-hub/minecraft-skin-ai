@@ -662,3 +662,160 @@ def assemble_neural_merge(assembled, polished_classic_modern, donor_parts):
     out = orig.copy()
     out[seam] = edit[seam]
     return Image.fromarray(out, "RGBA")
+
+
+# ---------------------------------------------------------------------------
+# Style merge (v1.5): merge STYLES, not just parts.
+#
+# The user picks, pixel by pixel on the classic 64x32 atlas, which pixels
+# come from which donor skin, and which skin is the MAIN one (the style
+# reference). Assembly is still pixel-exact:
+#   * start from the main skin;
+#   * for every donor, copy only the marked classic pixels (and their
+#     matching second-layer pixels when the donor has an opaque overlay
+#     pixel at the corresponding position) onto the result;
+#   * the marked classic pixels define the "adapt zone": the donor's
+#     design taken from those pixels must be redrawn by the neural net in
+#     the main skin's style (palette, shading, line/detail density).
+#
+# The same SD1.5 model then runs img2img on the assembled atlas with a
+# prompt asking for ONE consistent pixel-art style matching the main skin.
+# Final assembly after the model (assemble_style_merge):
+#   * pixels that belong to the main skin (not marked by any donor) are
+#     restored bit-for-bit;
+#   * donor-marked pixels come from the model output (style-adapted),
+#     but their second layer is rebuilt from the adapted base so hat /
+#     jacket / sleeves / pants always match the adapted design;
+#   * unmarked second-layer pixels of the main skin are preserved.
+# Without the neural step the result is the pixel-exact assembly
+# (donor pixels copied as-is) — the old fast behaviour.
+# ---------------------------------------------------------------------------
+
+def _modern_mask_from_classic(mask64x32):
+    """Classic 64x32 L/bool mask -> modern 64x64 bool mask (mirrors limbs)."""
+    return _classic_to_modern_mask(mask64x32)
+
+
+def _overlay_mask_from_classic(mask64x32):
+    """Modern bool mask of second-layer pixels matching a classic mask."""
+    base_m = _classic_to_modern_mask(mask64x32)
+    out = np.zeros((64, 64), dtype=bool)
+    for part, (base_map, over_map) in OVERLAY_PARTS.items():
+        for face in FACES:
+            bx, by, bw, bh = base_map[face]
+            ox, oy, ow, oh = over_map[face]
+            out[oy:oy + oh, ox:ox + ow] = base_m[by:by + bh, bx:bx + bw]
+    return out
+
+
+def union_classic_masks(masks):
+    """Union of classic 64x32 masks (PIL 'L' images or bool arrays)."""
+    u = np.zeros((32, 64), dtype=bool)
+    for m in masks:
+        if m is None:
+            continue
+        if isinstance(m, np.ndarray):
+            u |= m.astype(bool)
+        else:
+            u |= np.asarray(m.convert("L")) > 127
+    return u
+
+
+def assemble_style_merge(main_skin, donor_specs):
+    """Pixel-exact style-merge assembly.
+
+    `donor_specs` is a list of (donor_modern_skin, classic_mask64x32)
+    tuples. Later donors win where masks overlap. Only marked classic
+    pixels are copied from each donor; a marked base pixel also copies
+    the donor's matching second-layer pixel when it is opaque, and
+    clears the result's second-layer pixel when the donor's is
+    transparent (so a donor hat/jacket never leaves main-skin remnants).
+    Returns (assembled_modern, union_classic_mask_bool).
+    """
+    out = main_skin.convert("RGBA").copy()
+    out_arr = np.asarray(out).copy()
+    union = np.zeros((32, 64), dtype=bool)
+    for donor, mask in donor_specs:
+        if donor is None or mask is None:
+            continue
+        m = np.asarray(mask.convert("L")) > 127 if not isinstance(mask, np.ndarray) else mask.astype(bool)
+        if not m.any():
+            continue
+        union |= m
+        donor_arr = np.asarray(donor.convert("RGBA"))
+        modern_m = _modern_mask_from_classic(mask)
+        out_arr[modern_m] = donor_arr[modern_m]
+        # second layer follows the donor at marked positions
+        over_m = _overlay_mask_from_classic(mask)
+        out_arr[over_m] = donor_arr[over_m]
+    return Image.fromarray(out_arr, "RGBA"), union
+
+
+def style_merge_adapt_mask(union_classic_mask, dilate=2):
+    """Classic 64x32 L mask of the neural adapt zone for style merge.
+
+    The zone is every donor-marked classic pixel dilated by `dilate`
+    (default 2) so the model can also adjust the immediate surroundings
+    and blend the donor design into the main skin around the marks.
+    """
+    m = union_classic_mask.astype(bool) if isinstance(union_classic_mask, np.ndarray) \
+        else np.asarray(union_classic_mask.convert("L")) > 127
+    return Image.fromarray((_dilate_bool(m, dilate) * 255).astype(np.uint8), "L")
+
+
+def assemble_neural_style_merge(assembled, polished_classic_modern, union_classic_mask,
+                                expand=1, shade=0.82):
+    """Final style-merged skin after the neural style adaptation.
+
+    * Main-skin pixels (outside every donor mask) are restored from the
+      assembly bit-for-bit, second layer included.
+    * Donor-marked base pixels come from the model output (redrawn in the
+      main style).
+    * The second layer inside donor-marked areas is rebuilt from the
+      adapted base (like the neural overlay finish), so it always matches
+      the adapted design; donor second-layer pixels outside marked areas
+      were never copied in the first place.
+    """
+    mask_img = Image.fromarray((union_classic_mask.astype(np.uint8) * 255), "L") \
+        if isinstance(union_classic_mask, np.ndarray) else union_classic_mask
+    base = composite_edit(assembled, polished_classic_modern, mask_img)
+    # Parts touched by the union (for the overlay rebuild below).
+    m = np.asarray(mask_img.convert("L")) > 127
+    parts = []
+    for part in ("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg"):
+        classic_part = "right_arm" if part == "left_arm" else \
+            "right_leg" if part == "left_leg" else part
+        hit = False
+        for (x, y, w, h) in CLASSIC[classic_part].values():
+            if m[y:y + h, x:x + w].any():
+                hit = True
+                break
+        if hit:
+            parts.append(part)
+    if not parts:
+        return base
+    # Start from the assembly (keeps donor second-layer pixels copied at
+    # marked positions), then rebuild the overlay only where the base was
+    # adapted by the model, following the adapted colours.
+    # Clear the overlay of touched parts first: build_second_layer only
+    # ADDS outline pixels, so donor overlay pixels copied by the assembly
+    # would otherwise survive inside marked faces. After clearing, the
+    # rebuilt overlay follows the adapted base exactly; the mask below
+    # then restores unmarked overlay pixels from the assembly.
+    cleared = clear_second_layer(base, parts=tuple(parts))
+    rebuilt = build_second_layer(cleared, expand=expand, shade=shade, parts=tuple(parts))
+    # Base layer must be the composite (assembled outside marks, polished
+    # inside marks); the rebuilt overlay is accepted only inside marked
+    # areas, everywhere else the assembled skin is restored exactly.
+    out = np.asarray(assembled.convert("RGBA")).copy()
+    base_arr = np.asarray(base)
+    reb_arr = np.asarray(rebuilt)
+    base_m = _classic_to_modern_mask(mask_img)
+    over_m = _overlay_mask_from_classic(mask_img)
+    out[base_m] = base_arr[base_m]
+    # Rebuilt overlay is accepted only where the donor actually marked
+    # pixels; unmarked overlay pixels of touched faces keep the assembly
+    # (main skin's second layer) exactly.
+    marked_over = over_m & _overlay_mask_from_classic(mask_img)
+    out[marked_over] = reb_arr[marked_over]
+    return Image.fromarray(out, "RGBA")

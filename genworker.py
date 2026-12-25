@@ -49,8 +49,11 @@ def worker_main(argv):
     # --finish-mode overlay: model repaints clothing on --finish-parts faces,
     #   then the second layer is rebuilt from the polished base.
     # --finish-mode merge: model blends seams of donor parts only.
+    # --finish-mode style: model redraws donor-marked pixels in the main
+    #   skin's style; --finish-union is the classic 64x32 donor-pixel mask.
     parser.add_argument("--finish-mode", default="")
     parser.add_argument("--finish-parts", default="")
+    parser.add_argument("--finish-union", default="")
     parser.add_argument("--finish-expand", type=int, default=1)
     parser.add_argument("--finish-shade", type=float, default=0.82)
     args = parser.parse_args(argv)
@@ -79,7 +82,8 @@ def worker_main(argv):
 
         from diffusers import StableDiffusionImg2ImgPipeline, StableDiffusionPipeline
         from skinlib import (assemble_neural_merge, assemble_neural_overlay,
-                             composite_edit, generated_to_skin, skin_to_atlas768)
+                             assemble_neural_style_merge, composite_edit,
+                             generated_to_skin, skin_to_atlas768)
 
         _log("STAGE", "device", "Устройство: %s" % ("CUDA (GPU)" if cuda_ok else "CPU"))
         if cuda_ok:
@@ -205,6 +209,13 @@ def worker_main(argv):
                     parts = tuple(p for p in args.finish_parts.split(",") if p)
                     _log("STAGE", "extract", "Нейросеть сгладила стыки частей, возвращаю доноров как есть вне швов…")
                     skin = assemble_neural_merge(orig_skin, edited_modern, parts)
+                elif args.finish_mode == "style":
+                    import numpy as _np
+                    union_img = _PILImage.open(args.finish_union).convert("L") if args.finish_union else mask_img
+                    union = _np.asarray(union_img) > 127
+                    _log("STAGE", "extract", "Нейросеть подогнала донорские пиксели под основной стиль, собираю единый скин…")
+                    skin = assemble_neural_style_merge(orig_skin, edited_modern, union,
+                                                       expand=args.finish_expand, shade=args.finish_shade)
                 elif whole:
                     skin = edited_modern
                 else:

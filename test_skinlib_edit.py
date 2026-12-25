@@ -233,3 +233,58 @@ x,y,w,h = MODERN_TORSO["front"]
 assert (f14[y:y+h,x:x+w]==b14[y:y+h,x:x+w]).all(), "untouched torso changed by neural finish"
 print("neural merge assembly OK")
 print("ALL TESTS PASSED")
+
+# 15) style merge (v1.5): pixel marks from donors onto the MAIN skin.
+# Only marked classic pixels (and matching second layer) come from donors;
+# everything else stays the main skin bit-for-bit. Later donors win.
+from skinlib import (assemble_style_merge, style_merge_adapt_mask,
+                     assemble_neural_style_merge, union_classic_masks)
+main15 = make_flat_skin()
+donorA15 = Image.new("RGBA", (64, 64), (250, 10, 10, 255))
+donorB15 = Image.new("RGBA", (64, 64), (10, 250, 10, 255))
+maskA15 = Image.new("L", (64, 32), 0)
+_px = maskA15.load()
+for yy in range(8, 16):      # head front face in classic space
+    for xx in range(8, 16):
+        _px[xx, yy] = 255
+maskB15 = Image.new("L", (64, 32), 0)
+_px = maskB15.load()
+for yy in range(20, 32):     # torso front in classic space
+    for xx in range(20, 28):
+        _px[xx, yy] = 255
+assembled15, union15 = assemble_style_merge(main15, [(donorA15, maskA15), (donorB15, maskB15)])
+a15, m15 = np.asarray(assembled15), np.asarray(main15)
+x, y, w, h = MODERN_HEAD["front"]
+assert (a15[y:y+h, x:x+w, 0] == 250).all() and (a15[y:y+h, x:x+w, 1] == 10).all(), "donor A head-front pixels not taken"
+x, y, w, h = MODERN_TORSO["front"]
+assert (a15[y:y+h, x:x+w, 1] == 250).all(), "donor B torso-front pixels not taken"
+x, y, w, h = MODERN_HEAD["back"]
+assert (a15[y:y+h, x:x+w] == m15[y:y+h, x:x+w]).all(), "unmarked main head back changed"
+x, y, w, h = MODERN_RIGHT_LEG["front"]
+assert (a15[y:y+h, x:x+w] == m15[y:y+h, x:x+w]).all(), "unmarked main leg changed"
+assert union15[8:16, 8:16].all() and union15[20:32, 20:28].all()
+# adapt mask covers the union and is dilated by 2
+adapt15 = np.asarray(style_merge_adapt_mask(union15, dilate=2)) > 127
+assert adapt15[8:16, 8:16].all() and adapt15[20:32, 20:28].all()
+assert adapt15[6, 8] and adapt15[19, 24], "adapt mask not dilated around marks"
+print("style merge assembly OK")
+
+# 16) neural style merge assembly: main pixels restored bit-for-bit,
+# donor-marked pixels take the polished output, second layer inside
+# marked areas is rebuilt from the adapted base.
+polished16 = Image.new("RGBA", (64, 64), (30, 30, 30, 255))
+final16 = assemble_neural_style_merge(assembled15, polished16, union15, expand=1, shade=0.82)
+f16, a16 = np.asarray(final16), np.asarray(assembled15)
+x, y, w, h = MODERN_HEAD["front"]
+assert (f16[y:y+h, x:x+w, 0] == 30).all(), "adapted donor head pixels not accepted"
+x, y, w, h = MODERN_HEAD["back"]
+assert (f16[y:y+h, x:x+w] == a16[y:y+h, x:x+w]).all(), "main head back changed by style finish"
+x, y, w, h = MODERN_RIGHT_LEG["front"]
+assert (f16[y:y+h, x:x+w] == a16[y:y+h, x:x+w]).all(), "unmarked main leg changed by style finish"
+_, over16 = OVERLAY_PARTS["head"]
+ox, oy, ow, oh = over16["front"]
+front_over16 = f16[oy:oy+oh, ox:ox+ow]
+opaque16 = front_over16[front_over16[:, :, 3] > 0]
+assert len(opaque16) and (opaque16[:, 0] <= 30).all(), "style overlay does not follow adapted base"
+print("neural style merge assembly OK")
+print("ALL TESTS PASSED")

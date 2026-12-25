@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -423,6 +423,49 @@ class SkinApp(tk.Tk):
                         variable=self.merge_neural_var).pack(anchor="w", padx=8, pady=(4, 0))
         ttk.Button(box_merge, text="Собрать объединённый скин",
                    style="Accent.TButton", command=self._on_merge_build).pack(fill="x", padx=8, pady=(6, 8))
+
+        # ---- Style merge (v1.5): pixel masks per donor + main style ----
+        box_style = ttk.LabelFrame(right, text="Объединить СТИЛИ скинов: пиксели доноров под основной стиль")
+        box_style.pack(fill="x", pady=(8, 0))
+        ttk.Label(box_style, text="Основной скин задаёт стиль (палитру и детализацию). У каждого донора отметь на атласе "
+                                  "пиксели, которые берём от него (например, только лицо). Нейросеть перерисует эти "
+                                  "пиксели в стиле основного скина; остальное останется от основного бит-в-бит.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(6, 2))
+        row_style_main = ttk.Frame(box_style)
+        row_style_main.pack(fill="x", padx=8, pady=(2, 2))
+        ttk.Label(row_style_main, text="Основной скин:").pack(side="left")
+        self.style_main_var = tk.StringVar(value="")
+        ttk.Entry(row_style_main, textvariable=self.style_main_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row_style_main, text="Текущий скин",
+                   command=self._on_style_main_current).pack(side="left")
+        ttk.Button(row_style_main, text="Файл…",
+                   command=self._on_style_main_pick).pack(side="left", padx=(4, 0))
+        # Donor slots: file + mask canvas handled by popup editor buttons.
+        self.style_donors = []  # list of dicts: path (str), mask (PIL L 64x32)
+        self.style_donor_list = tk.Listbox(box_style, height=3, bg="#14141f", fg="#cfcfe8",
+                                           selectmode="browse", activestyle="none")
+        self.style_donor_list.pack(fill="x", padx=8, pady=(2, 2))
+        row_style_donors = ttk.Frame(box_style)
+        row_style_donors.pack(fill="x", padx=8, pady=(0, 2))
+        ttk.Button(row_style_donors, text="＋ Добавить донора",
+                   command=self._on_style_add_donor).pack(side="left")
+        ttk.Button(row_style_donors, text="✎ Отметить пиксели донора",
+                   command=self._on_style_edit_donor).pack(side="left", padx=6)
+        ttk.Button(row_style_donors, text="✕ Убрать донора",
+                   command=self._on_style_remove_donor).pack(side="left")
+        ttk.Button(row_style_donors, text="Весь донор целиком",
+                   command=self._on_style_donor_all).pack(side="left", padx=6)
+        self.style_strength_var = tk.DoubleVar(value=0.65)
+        row_style_str = ttk.Frame(box_style)
+        row_style_str.pack(fill="x", padx=8, pady=(2, 0))
+        ttk.Label(row_style_str, text="Сила подгонки стиля:").pack(side="left")
+        ttk.Scale(row_style_str, from_=0.3, to=0.9, variable=self.style_strength_var,
+                  orient="horizontal", length=130).pack(side="left", padx=4)
+        self.style_neural_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row_style_str, text="Подогнать нейросетью под основной стиль",
+                        variable=self.style_neural_var).pack(side="left", padx=8)
+        ttk.Button(box_style, text="Объединить стили",
+                   style="Accent.TButton", command=self._on_style_merge_build).pack(fill="x", padx=8, pady=(6, 8))
 
         bottom = ttk.Frame(main)
         bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
@@ -1387,6 +1430,272 @@ class SkinApp(tk.Tk):
             except Exception:
                 pass
 
+    # ------------------------------------------------- style merge (v1.5)
+    def _style_donor_refresh(self):
+        try:
+            self.style_donor_list.delete(0, "end")
+            for i, d in enumerate(getattr(self, "style_donors", [])):
+                m = d.get("mask")
+                cnt = 0
+                if m is not None:
+                    cnt = sum(1 for v in m.getdata() if v > 127)
+                self.style_donor_list.insert(
+                    "end", "%d. %s — отмечено пикселей: %d" % (i + 1, Path(d["path"]).name, cnt))
+        except Exception:
+            pass
+
+    def _on_style_main_current(self):
+        skin = self._current_skin_image()
+        if skin is None:
+            messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин или загрузи PNG в редакторе выше — он станет основным.")
+            return
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        p = outdir / ("style_main_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
+        skin.convert("RGBA").save(p)
+        self.style_main_var.set(str(p))
+        self.status_var.set("Основной скин (стиль): %s" % p.name)
+
+    def _on_style_main_pick(self):
+        chosen = filedialog.askopenfilename(
+            title="Выбери ОСНОВНОЙ скин (его стиль сохраняем)",
+            filetypes=[("PNG скины", "*.png"), ("Все файлы", "*.*")])
+        if chosen:
+            self.style_main_var.set(chosen)
+
+    def _on_style_add_donor(self):
+        chosen = filedialog.askopenfilename(
+            title="Выбери скин-донор (от него отметишь пиксели)",
+            filetypes=[("PNG скины", "*.png"), ("Все файлы", "*.*")])
+        if not chosen:
+            return
+        from PIL import Image
+        self.style_donors.append({"path": chosen, "mask": Image.new("L", (64, 32), 0)})
+        self._style_donor_refresh()
+        try:
+            self.style_donor_list.selection_set(len(self.style_donors) - 1)
+        except Exception:
+            pass
+        self._on_style_edit_donor()
+
+    def _on_style_remove_donor(self):
+        try:
+            sel = self.style_donor_list.curselection()
+        except Exception:
+            sel = ()
+        if not sel:
+            messagebox.showwarning(APP_NAME, "Сначала выбери донора в списке выше.")
+            return
+        del self.style_donors[int(sel[0])]
+        self._style_donor_refresh()
+
+    def _on_style_donor_all(self):
+        try:
+            sel = self.style_donor_list.curselection()
+        except Exception:
+            sel = ()
+        if not sel:
+            messagebox.showwarning(APP_NAME, "Сначала выбери донора в списке выше.")
+            return
+        from PIL import Image
+        self.style_donors[int(sel[0])]["mask"] = Image.new("L", (64, 32), 255)
+        self._style_donor_refresh()
+
+    def _on_style_edit_donor(self):
+        try:
+            sel = self.style_donor_list.curselection()
+        except Exception:
+            sel = ()
+        if not sel:
+            messagebox.showwarning(APP_NAME, "Сначала добавь донора кнопкой «＋ Добавить донора» "
+                                             "и выбери его в списке.")
+            return
+        idx = int(sel[0])
+        donor = self.style_donors[idx]
+        try:
+            skin = self._load_skin_for_merge(donor["path"])
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, "Не удалось открыть донора:\n%s" % exc)
+            return
+        from skinlib import modern_to_classic
+        win = tk.Toplevel(self)
+        win.title("Пиксели донора: %s" % Path(donor["path"]).name)
+        win.configure(bg="#1e1e2e")
+        ttk.Label(win, text="Кликай по атласу донора: левая кнопка — взять пиксель от этого донора, "
+                            "правая — снять. Отмеченное потом перерисует нейросеть в стиле основного скина.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(8, 4))
+        cell = 7
+        canvas = tk.Canvas(win, width=64 * cell, height=32 * cell, bg="#14141f",
+                           highlightthickness=1, highlightbackground="#3a3a55", cursor="crosshair")
+        canvas.pack(padx=8, pady=(0, 6))
+        base_classic = modern_to_classic(skin)
+        holder = {}
+
+        def _draw():
+            from PIL import Image as _I
+            from PIL import ImageTk
+            canvas.delete("all")
+            big = base_classic.resize((64 * cell, 32 * cell), _I.NEAREST)
+            holder["photo"] = ImageTk.PhotoImage(big)
+            canvas.create_image(0, 0, anchor="nw", image=holder["photo"])
+            for gx in range(65):
+                canvas.create_line(gx * cell, 0, gx * cell, 32 * cell, fill="#000000", width=1)
+            for gy in range(33):
+                canvas.create_line(0, gy * cell, 64 * cell, gy * cell, fill="#000000", width=1)
+            px = donor["mask"].load()
+            for yy in range(32):
+                for xx in range(64):
+                    if px[xx, yy]:
+                        canvas.create_rectangle(xx * cell, yy * cell, (xx + 1) * cell, (yy + 1) * cell,
+                                                fill="#ff3b6b", outline="", stipple="gray50")
+
+        def _paint(ev, val):
+            cx, cy = int(ev.x // cell), int(ev.y // cell)
+            if 0 <= cx < 64 and 0 <= cy < 32:
+                donor["mask"].load()[cx, cy] = val
+                _draw()
+
+        canvas.bind("<Button-1>", lambda e: _paint(e, 255))
+        canvas.bind("<B1-Motion>", lambda e: _paint(e, 255))
+        canvas.bind("<Button-3>", lambda e: _paint(e, 0))
+        canvas.bind("<B3-Motion>", lambda e: _paint(e, 0))
+        _draw()
+
+        def _part(part):
+            from PIL import Image as _I2
+            from skinlib import CLASSIC as _CL
+            donor["mask"] = _I2.new("L", (64, 32), 0)
+            if part == "all":
+                donor["mask"] = _I2.new("L", (64, 32), 255)
+            else:
+                pxm = donor["mask"].load()
+                for (x, y, w, h) in _CL[part].values():
+                    for yy in range(y, y + h):
+                        for xx in range(x, x + w):
+                            pxm[xx, yy] = 255
+            _draw()
+
+        rowb = ttk.Frame(win)
+        rowb.pack(fill="x", padx=8, pady=(0, 4))
+        for _lbl, _p in (("Лицо+голова", "head"), ("Торс", "torso"),
+                         ("Правая рука", "right_arm"), ("Правая нога", "right_leg"), ("Весь скин", "all")):
+            ttk.Button(rowb, text=_lbl, command=lambda pp=_p: _part(pp)).pack(side="left", padx=2)
+
+        def _done():
+            self._style_donor_refresh()
+            win.destroy()
+
+        ttk.Button(win, text="Готово", style="Accent.TButton", command=_done).pack(fill="x", padx=8, pady=(0, 8))
+        win.wait_window()
+        self._style_donor_refresh()
+
+    def _on_style_merge_build(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
+        main_path = (self.style_main_var.get().strip() if getattr(self, "style_main_var", None) else "")
+        if not main_path:
+            self._on_style_main_current()
+            main_path = self.style_main_var.get().strip()
+            if not main_path:
+                return
+        donors = getattr(self, "style_donors", [])
+        if not donors:
+            messagebox.showwarning(APP_NAME, "Добавь хотя бы одного донора кнопкой «＋ Добавить донора» "
+                                             "и отметь его пиксели.")
+            return
+        try:
+            main_skin = self._load_skin_for_merge(main_path)
+            specs = []
+            for d in donors:
+                if d.get("mask") is None or not any(d["mask"].getdata()):
+                    continue
+                specs.append((self._load_skin_for_merge(d["path"]), d["mask"]))
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, "Не удалось открыть основной скин или донора:\n%s" % exc)
+            return
+        if not specs:
+            messagebox.showwarning(APP_NAME, "Ни у одного донора не отмечены пиксели. "
+                                             "Выбери донора в списке и нажми «Отметить пиксели донора».")
+            return
+        try:
+            from skinlib import assemble_style_merge
+            assembled, union = assemble_style_merge(main_skin, specs)
+            if getattr(self, "style_neural_var", None) is not None and self.style_neural_var.get():
+                self._start_style_finish(assembled, union)
+                return
+            self._show_result_skin(assembled, "Стили объединены пиксельно: отмеченные пиксели доноров на основном скине. "
+                                              "Нейросетевая подгонка стиля выключена — включи галочку, чтобы модель перерисовала донорские пиксели в стиле основного.")
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, "Не удалось объединить стили: %s" % exc)
+
+    def _start_style_finish(self, assembled, union):
+        """Neural style adaptation: same SD1.5 img2img redraws donor-marked
+        pixels in the MAIN skin's style. Final assembly restores every
+        main-skin pixel outside the donor union bit-for-bit."""
+        from downloader import model_dir, pylibs_dir
+        from skinlib import style_merge_adapt_mask
+        from PIL import Image as _Im
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        src_path = outdir / ("style_src_%s.png" % stamp)
+        adapt_path = outdir / ("style_adapt_%s.png" % stamp)
+        union_path = outdir / ("style_union_%s.png" % stamp)
+        assembled.convert("RGBA").save(src_path)
+        style_merge_adapt_mask(union, dilate=2).save(adapt_path)
+        _Im.fromarray((union.astype("uint8") * 255), "L").save(union_path)
+        prompt = ("minecraft skin texture in ONE consistent pixel-art style, "
+                  "all parts matching the main outfit: same color palette, same shading, "
+                  "same level of detail and clean pixel edges everywhere, "
+                  "seamless unified character design, head torso arms and legs in one style")
+        try:
+            seed = int(self.seed_var.get().strip() or "0")
+        except ValueError:
+            seed = 0
+        if seed == 0:
+            seed = int(time.time()) % 1000000000
+        self._finish_mode = "style"
+        self._finish_label = ("Стили объединены: нейросеть подогнала донорские пиксели под основной стиль, "
+                              "остальной скин остался от основного бит-в-бит. Теперь сохрани PNG.")
+        self.current_skins = []
+        self.selected = 0
+        self._clear_previews()
+        self._img_refs = []
+        self.busy = True
+        self.gen_btn.state(["disabled"])
+        try:
+            self.edit_btn.state(["disabled"])
+        except Exception:
+            pass
+        self.stop_btn.state(["disabled"])
+        self.progress["value"] = 0
+        self._stages_clear()
+        self._stages_log("• Нейросеть объединяет стили: перерисовывает отмеченные пиксели доноров "
+                         "в стиле основного скина (палитра, тени, детализация)…")
+        self.status_var.set("Нейросеть подгоняет доноров под основной стиль…")
+        args = [
+            "--pylibs", str(pylibs_dir(self.data_root)),
+            "--model", str(model_dir(self.data_root)),
+            "--prompt", prompt,
+            "--seed", str(seed),
+            "--steps", str(int(self.steps_var.get())),
+            "--guidance", "%.2f" % self.guidance_var.get(),
+            "--count", "1",
+            "--outdir", str(outdir),
+            "--edit-skin", str(src_path),
+            "--edit-mask", str(adapt_path),
+            "--edit-strength", "%.2f" % float(self.style_strength_var.get()),
+            "--finish-mode", "style",
+            "--finish-union", str(union_path),
+            "--finish-expand", str(int(self.over_expand_var.get())),
+            "--finish-shade", "%.2f" % float(self.over_shade_var.get()),
+        ]
+        self._gen_args = args
+        self._gen_outdir = outdir
+        self._gen_count = 1
+        self._spawn_worker()
+
     # --------------------------------------------------------- Minecraft API
     def _on_mc_login(self):
         self.mc_var.set("Открываю вход Microsoft в браузере…")
@@ -1463,3 +1772,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
