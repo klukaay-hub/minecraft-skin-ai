@@ -54,8 +54,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Minecraft Skin AI v1.0.0
+          tag_name: v1.0.1
+          name: Minecraft Skin AI v1.0.1
           body: |
             Локальный генератор скинов Minecraft по описанию для GTX 1660 Super (6 ГБ).
 
