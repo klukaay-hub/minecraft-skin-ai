@@ -1,0 +1,637 @@
+# -*- coding: utf-8 -*-
+"""Minecraft Skin AI — локальный генератор скинов Minecraft по описанию.
+
+GTX 1660 Super friendly: Stable Diffusion 1.5 (fp16, ~2.5 GB VRAM),
+предобученная модель Monadical Labs. Обучать ничего не нужно: при первом
+запуске приложение само скачивает PyTorch с CUDA и веса модели (~7 ГБ),
+дальше работает полностью офлайн.
+"""
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+# When frozen by PyInstaller, bundled modules live in sys._MEIPASS; make sure
+# they are importable (skinlib / downloader / genworker / minecraft_api).
+_MEI = getattr(sys, "_MEIPASS", None)
+if _MEI and _MEI not in sys.path:
+    sys.path.insert(0, _MEI)
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+APP_NAME = "Minecraft Skin AI"
+APP_VERSION = "1.0"
+
+PRESETS = [
+    ("Рыцарь", "knight in shining armor with a red plume helmet"),
+    ("Пират", "pirate captain with a tricorn hat and an eyepatch"),
+    ("Ниндзя", "ninja in black outfit with a red scarf"),
+    ("Маг", "wizard with a purple robe and a pointed hat"),
+    ("Робот", "cute white robot with blue glowing eyes"),
+    ("Космонавт", "astronaut in a white spacesuit with a gold visor"),
+    ("Кот", "orange cat costume with ears and a tail"),
+    ("Викинг", "viking warrior with a horned helmet and fur cloak"),
+    ("Супергерой", "superhero in a red and blue suit with a cape"),
+    ("Зомби", "zombie with torn green clothes"),
+]
+
+NEGATIVE_HINT = ""  # negative prompt is fixed inside the worker
+
+
+def _is_stopped(proc):
+    return proc is None or proc.poll() is not None
+
+
+def app_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def exe_cmd() -> list:
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, str(Path(__file__).resolve().with_name("main.py"))]
+
+
+def _bundled(name: str):
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        p = Path(base) / name
+        if p.exists():
+            return str(p)
+    return str(Path(__file__).resolve().parent / name)
+
+
+def open_worker(pylibs: Path, args: list):
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPATH"] = str(pylibs) + os.pathsep + env.get("PYTHONPATH", "")
+    script = _bundled("genworker.py")
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--worker"] + args
+    else:
+        cmd = [sys.executable, script] + args
+    kwargs = dict(
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(app_root()),
+    )
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    return subprocess.Popen(cmd, **kwargs)
+
+
+class SkinApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("%s %s" % (APP_NAME, APP_VERSION))
+        self.geometry("980x660")
+        self.minsize(860, 560)
+        self.configure(bg="#1e1e2e")
+
+        self.root_path = app_root()
+        self.q: queue.Queue = queue.Queue()
+        self.worker_proc = None
+        self.busy = False
+        self.current_skins = []  # list of (skin_path, PIL Image preview)
+        self.selected = 0
+        self.preview_labels = []
+        self.preview_images = []
+        self._pil_cache = {}
+        self._img_refs = []
+        self.minecraft_token = None
+        self.minecraft_name = None
+
+        self._build_ui()
+        self.after(80, self._poll_queue)
+        threading.Thread(target=self._startup_checks, daemon=True).start()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("TFrame", background="#1e1e2e")
+        style.configure("TLabel", background="#1e1e2e", foreground="#e6e6f0",
+                        font=("Segoe UI", 10))
+        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"), foreground="#ffffff")
+        style.configure("Sub.TLabel", font=("Segoe UI", 9), foreground="#9a9ab5")
+        style.configure("Status.TLabel", font=("Segoe UI", 9), foreground="#8be9a8")
+        style.configure("Warn.TLabel", font=("Segoe UI", 9), foreground="#f9c74f")
+        style.configure("TButton", font=("Segoe UI", 10), padding=6)
+        style.configure("Accent.TButton", font=("Segoe UI", 11, "bold"), padding=8)
+        style.configure("TRadiobutton", background="#1e1e2e", foreground="#e6e6f0",
+                        font=("Segoe UI", 10))
+        style.configure("TLabelframe", background="#1e1e2e")
+        style.configure("TLabelframe.Label", background="#1e1e2e", foreground="#c9c9e0",
+                        font=("Segoe UI", 10, "bold"))
+
+        main = ttk.Frame(self, padding=12)
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=3)
+        main.columnconfigure(1, weight=2)
+        main.rowconfigure(1, weight=1)
+
+        # Header
+        header = ttk.Frame(main)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Label(header, text="⛏  Minecraft Skin AI", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="  локальная ИИ-генерация скинов • GTX 1660 Super • без обучения",
+                  style="Sub.TLabel").pack(side="left", pady=(6, 0))
+
+        # ---- Left column: controls ----
+        left = ttk.Frame(main)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+
+        box_desc = ttk.LabelFrame(left, text="Описание скина (по-английски — так модель понимает лучше)")
+        box_desc.pack(fill="x", pady=(0, 8))
+        self.prompt_var = tk.StringVar(value="knight in shining armor with a red plume helmet")
+        self.prompt_entry = ttk.Entry(box_desc, textvariable=self.prompt_var, font=("Segoe UI", 11))
+        self.prompt_entry.pack(fill="x", padx=8, pady=8)
+        self.prompt_entry.bind("<Return>", lambda e: self._on_generate())
+
+        presets_frame = ttk.Frame(box_desc)
+        presets_frame.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Label(presets_frame, text="Идеи:").pack(side="left", padx=(0, 4))
+        for label, prompt in PRESETS:
+            b = ttk.Button(presets_frame, text=label,
+                           command=lambda p=prompt: self.prompt_var.set(p))
+            b.pack(side="left", padx=2)
+
+        box_params = ttk.LabelFrame(left, text="Параметры")
+        box_params.pack(fill="x", pady=(0, 8))
+
+        row = ttk.Frame(box_params)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="Качество (шагов):").pack(side="left")
+        self.steps_var = tk.IntVar(value=35)
+        ttk.Scale(row, from_=15, to=60, variable=self.steps_var,
+                  orient="horizontal").pack(side="left", fill="x", expand=True, padx=8)
+        self.steps_label = ttk.Label(row, text="35", width=4)
+        self.steps_label.pack(side="left")
+        self.steps_var.trace_add("write", lambda *a: self.steps_label.config(text=str(int(self.steps_var.get()))))
+
+        row = ttk.Frame(box_params)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="Сила подсказки:").pack(side="left")
+        self.guidance_var = tk.DoubleVar(value=7.5)
+        ttk.Scale(row, from_=3.0, to=15.0, variable=self.guidance_var,
+                  orient="horizontal").pack(side="left", fill="x", expand=True, padx=8)
+        self.guidance_label = ttk.Label(row, text="7.5", width=4)
+        self.guidance_label.pack(side="left")
+        self.guidance_var.trace_add("write", lambda *a: self.guidance_label.config(text="%.1f" % self.guidance_var.get()))
+
+        row = ttk.Frame(box_params)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="Вариантов сразу:").pack(side="left")
+        self.count_var = tk.IntVar(value=2)
+        for n in (1, 2, 4):
+            ttk.Radiobutton(row, text=str(n), variable=self.count_var, value=n).pack(side="left", padx=4)
+
+        row = ttk.Frame(box_params)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="Seed (0 = случайный):").pack(side="left")
+        self.seed_var = tk.StringVar(value="0")
+        ttk.Entry(row, textvariable=self.seed_var, width=14).pack(side="left", padx=6)
+        ttk.Label(row, text="тот же seed + описание = тот же скин", style="Sub.TLabel").pack(side="left")
+
+        self.gen_btn = ttk.Button(left, text="🎲  Сгенерировать скин", style="Accent.TButton",
+                                  command=self._on_generate)
+        self.gen_btn.pack(fill="x", pady=(2, 4))
+        self.stop_btn = ttk.Button(left, text="Остановить", command=self._on_stop)
+        self.stop_btn.pack(fill="x", pady=(0, 8))
+        self.stop_btn.state(["disabled"])
+
+        self.progress = ttk.Progressbar(left, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(0, 4))
+        self.status_var = tk.StringVar(value="Проверка системы…")
+        ttk.Label(left, textvariable=self.status_var, style="Status.TLabel").pack(anchor="w")
+        self.device_var = tk.StringVar(value="")
+        ttk.Label(left, textvariable=self.device_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+
+        box_mc = ttk.LabelFrame(left, text="Minecraft: установить скин на аккаунт")
+        box_mc.pack(fill="x", pady=(10, 0))
+        row = ttk.Frame(box_mc)
+        row.pack(fill="x", padx=8, pady=6)
+        self.mc_login_btn = ttk.Button(row, text="Войти в Microsoft", command=self._on_mc_login)
+        self.mc_login_btn.pack(side="left")
+        self.mc_apply_btn = ttk.Button(row, text="Установить выбранный скин", command=self._on_mc_apply)
+        self.mc_apply_btn.pack(side="left", padx=6)
+        self.mc_apply_btn.state(["disabled"])
+        self.mc_var = tk.StringVar(value="Нужен Java-аккаунт с лицензией Minecraft.")
+        ttk.Label(box_mc, textvariable=self.mc_var, style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 6))
+
+        # ---- Right column: previews ----
+        right = ttk.Frame(main)
+        right.grid(row=1, column=1, sticky="nsew")
+        box_prev = ttk.LabelFrame(right, text="Результат — клик выбирает вариант")
+        box_prev.pack(fill="both", expand=True)
+        self.preview_frame = ttk.Frame(box_prev)
+        self.preview_frame.pack(fill="both", expand=True, padx=8, pady=8)
+
+        bottom = ttk.Frame(main)
+        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.save_btn = ttk.Button(bottom, text="💾  Сохранить выбранный скин (.png 64×64)",
+                                   style="Accent.TButton", command=self._on_save)
+        self.save_btn.pack(side="left")
+        self.save_btn.state(["disabled"])
+        self.open_btn = ttk.Button(bottom, text="Открыть папку со скинами", command=self._on_open_folder)
+        self.open_btn.pack(side="left", padx=8)
+        ttk.Label(bottom, text="Скин 64×64 можно загрузить на minecraft.net или в лаунчер.",
+                  style="Sub.TLabel").pack(side="left", padx=4)
+
+    # ------------------------------------------------------------- startup
+    def _startup_checks(self):
+        from downloader import ensure_model, ensure_runtime, model_ready, pylibs_dir, runtime_ready
+
+        root = self.root_path
+        pylibs = pylibs_dir(root)
+
+        if not runtime_ready(root):
+            self.q.put(("status", "Первый запуск: скачиваю PyTorch с CUDA и библиотеки ИИ (~2.8 ГБ). Это один раз…"))
+            try:
+                ensure_runtime(root, lambda frac, msg: self.q.put(("download", (frac, msg))))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("fatal", "Не удалось скачать библиотеки ИИ: %s" % exc))
+                return
+
+        if not model_ready(root):
+            self.q.put(("status", "Скачиваю обученную модель скинов (~4.3 ГБ). Обучать ничего не нужно — модель уже готова…"))
+            try:
+                ensure_model(root, lambda frac, msg: self.q.put(("download", (frac, msg))))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("fatal", "Не удалось скачать модель: %s" % exc))
+                return
+
+        self.q.put(("status", "Проверяю видеокарту…"))
+        try:
+            proc = open_worker(pylibs, ["--check"])
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("CHECK_CUDA"):
+                    cuda_ok = line.split()[-1] == "True"
+                    self.q.put(("cuda", cuda_ok))
+                elif line.startswith("CHECK_DEVICE"):
+                    self.q.put(("device", line.split(" ", 1)[1] if " " in line else ""))
+                elif line.startswith("ERROR"):
+                    self.q.put(("fatal", "Ошибка проверки: %s" % line[5:].strip()))
+                    return
+            proc.wait(timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("fatal", "Ошибка проверки: %s" % exc))
+            return
+        self.q.put(("status", "Готово! Опиши скин слева и нажми «Сгенерировать»."))
+
+    # --------------------------------------------------------------- queue
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                self._handle(kind, payload)
+        except queue.Empty:
+            pass
+        self.after(80, self._poll_queue)
+
+    def _handle(self, kind, payload):
+        if kind == "status":
+            self.status_var.set(payload)
+        elif kind == "download":
+            frac, msg = payload
+            self.progress["value"] = frac * 100
+            self.status_var.set(msg)
+        elif kind == "cuda":
+            self._cuda_ok = payload
+            if not payload:
+                self.device_var.set("⚠ CUDA не найдена — генерация будет на CPU (медленно, 3–8 мин за скин).")
+            self.gen_btn.state(["!disabled"])
+        elif kind == "device":
+            if payload and payload != "CPU":
+                self.device_var.set("Видеокарта: %s — отлично, генерация на GPU (~10–30 сек)." % payload)
+        elif kind == "fatal":
+            self.status_var.set(payload)
+            messagebox.showerror(APP_NAME, payload + "\n\nПроверь интернет и попробуй запустить ещё раз.")
+        elif kind == "gen_status":
+            self.status_var.set(payload)
+        elif kind == "gen_progress":
+            i, k, n = payload
+            self.progress["value"] = 100.0 * k / max(n, 1)
+            self.status_var.set("Генерация варианта %d… шаг %d/%d" % (i + 1, k, n))
+        elif kind == "var_done":
+            self._load_preview(payload)
+        elif kind == "gen_done":
+            self._finish_generation()
+        elif kind == "gen_error":
+            self._finish_generation()
+            messagebox.showerror(APP_NAME, "Ошибка генерации:\n%s" % payload)
+
+    # ----------------------------------------------------------- generation
+    def _on_generate(self):
+        if self.busy:
+            return
+        prompt = self.prompt_var.get().strip()
+        if not prompt:
+            messagebox.showwarning(APP_NAME, "Сначала опиши скин!")
+            return
+        try:
+            seed = int(self.seed_var.get().strip() or "0")
+        except ValueError:
+            seed = 0
+        if seed == 0:
+            seed = int(time.time()) % 1000000000
+
+        from downloader import model_dir, pylibs_dir
+
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        # clear previous run files
+        for f in outdir.glob("skin_*.png"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        for f in outdir.glob("gen_*.png"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+        self.current_skins = []
+        self.selected = 0
+        self._clear_previews()
+        self._img_refs = []
+
+        self.busy = True
+        self.gen_btn.state(["disabled"])
+        self.stop_btn.state(["!disabled"])
+        self.progress["value"] = 0
+        self.status_var.set("Загружаю ИИ-модель на видеокарту (первый раз ~10 сек)…")
+
+        args = [
+            "--pylibs", str(pylibs_dir(self.root_path)),
+            "--model", str(model_dir(self.root_path)),
+            "--prompt", prompt,
+            "--seed", str(seed),
+            "--steps", str(int(self.steps_var.get())),
+            "--guidance", "%.2f" % self.guidance_var.get(),
+            "--count", str(int(self.count_var.get())),
+            "--outdir", str(outdir),
+        ]
+        self._gen_args = args
+        self._gen_outdir = outdir
+        self._gen_count = int(self.count_var.get())
+        self._spawn_worker()
+
+    def _spawn_worker(self):
+        from downloader import pylibs_dir
+
+        self.worker_proc = open_worker(pylibs_dir(self.root_path), self._gen_args)
+        self._worker_started = time.time()
+        threading.Thread(target=self._read_worker, daemon=True).start()
+
+    def _read_worker(self):
+        proc = self.worker_proc
+        if proc is None or proc.stdout is None:
+            self.q.put(("gen_error", "Не удалось запустить генератор"))
+            return
+        seen_ready = False
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("READY"):
+                seen_ready = True
+                self.q.put(("gen_status", "Модель загружена, генерирую…"))
+            elif line.startswith("VAR_DONE"):
+                try:
+                    idx = int(line.split()[-1])
+                except Exception:
+                    idx = 0
+                self.q.put(("var_done", idx))
+            elif line.startswith("VAR "):
+                try:
+                    idx = int(line.split()[-1])
+                except Exception:
+                    idx = 0
+                self.q.put(("gen_status", "Генерация варианта %d…" % (idx + 1)))
+            elif line.startswith("STEP"):
+                parts = line.split()
+                if len(parts) >= 4:
+                    try:
+                        self.q.put(("gen_progress", (int(parts[1]), int(parts[2]), int(parts[3]))))
+                    except ValueError:
+                        pass
+            elif line.startswith("ERROR"):
+                self.q.put(("gen_error", line[5:].strip() or "неизвестная ошибка"))
+                return
+            elif line.startswith("DONE"):
+                self.q.put(("gen_done", None))
+                return
+        # stream ended without DONE
+        if seen_ready:
+            self.q.put(("gen_done", None))
+        else:
+            if _is_stopped(proc):
+                # User pressed Stop (or closed the app): not an error.
+                self.q.put(("gen_done", None))
+            else:
+                self.q.put(("gen_error", "Генератор завершился неожиданно (код %s)" % proc.poll()))
+
+    def _on_stop(self):
+        proc = self.worker_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._finish_generation()
+        self.status_var.set("Генерация остановлена.")
+
+    def _finish_generation(self):
+        self.busy = False
+        self.gen_btn.state(["!disabled"])
+        self.stop_btn.state(["disabled"])
+        if self.current_skins:
+            self.save_btn.state(["!disabled"])
+            self.status_var.set("Готово! Выбери вариант кликом и сохрани PNG 64×64.")
+        self.progress["value"] = 100 if self.current_skins else self.progress["value"]
+
+    # ------------------------------------------------------------- previews
+    def _clear_previews(self):
+        for w in self.preview_frame.winfo_children():
+            w.destroy()
+        self.preview_labels = []
+
+    def _load_preview(self, idx):
+        skin_path = self._gen_outdir / ("skin_%d.png" % idx)
+        if not skin_path.exists():
+            return
+        from skinlib import render_front_preview
+
+        try:
+            from PIL import Image, ImageTk
+
+            skin = Image.open(skin_path).convert("RGBA")
+            preview = render_front_preview(skin, scale=9)
+            photo = ImageTk.PhotoImage(preview)
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("gen_status", "Не удалось показать превью: %s" % exc))
+            return
+
+        self._img_refs.append(photo)
+        while len(self.current_skins) <= idx:
+            self.current_skins.append(None)
+        self.current_skins[idx] = (str(skin_path), preview)
+
+        # lay out in a grid of 2 columns
+        col = idx % 2
+        row = idx // 2
+        self.preview_frame.columnconfigure(col, weight=1)
+        lbl = tk.Label(self.preview_frame, image=photo, bg="#1e1e2e", cursor="hand2",
+                       highlightthickness=2, highlightbackground="#1e1e2e")
+        lbl.grid(row=row, column=col, padx=6, pady=6, sticky="n")
+        lbl.bind("<Button-1>", lambda e, i=idx: self._select_variant(i))
+        self.preview_labels.append((idx, lbl))
+        if len(self.current_skins) == 1 and idx == 0:
+            self._select_variant(0)
+        self.save_btn.state(["!disabled"])
+
+    def _select_variant(self, idx):
+        self.selected = idx
+        for i, lbl in self.preview_labels:
+            color = "#8be9a8" if i == idx else "#1e1e2e"
+            try:
+                lbl.config(highlightbackground=color)
+            except Exception:
+                pass
+        self.status_var.set("Выбран вариант %d. Нажми «Сохранить скин»." % (idx + 1))
+
+    # ------------------------------------------------------------ save / mc
+    def _on_save(self):
+        if not self.current_skins or self.selected >= len(self.current_skins):
+            return
+        item = self.current_skins[self.selected]
+        if item is None:
+            return
+        src = Path(item[0])
+        default = "skin_%s.png" % time.strftime("%Y%m%d_%H%M%S")
+        dest = filedialog.asksaveasfilename(
+            title="Сохранить скин Minecraft 64×64",
+            initialfile=default,
+            defaultextension=".png",
+            filetypes=[("PNG", "*.png")],
+        )
+        if not dest:
+            return
+        try:
+            import shutil
+
+            shutil.copyfile(src, dest)
+            self.status_var.set("Скин сохранён: %s" % dest)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, "Не удалось сохранить: %s" % exc)
+
+    def _on_open_folder(self):
+        folder = self.root_path / "skins"
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(folder))  # Windows
+        except Exception:
+            try:
+                subprocess.Popen(["xdg-open", str(folder)])
+            except Exception:
+                pass
+
+    # --------------------------------------------------------- Minecraft API
+    def _on_mc_login(self):
+        self.mc_var.set("Открываю вход Microsoft в браузере…")
+        threading.Thread(target=self._mc_login_thread, daemon=True).start()
+
+    def _mc_login_thread(self):
+        try:
+            import minecraft_api as mc
+
+            code_url = mc.start_device_login()
+            self.after(0, lambda: webbrowser.open(code_url))
+            self.after(0, lambda: self.mc_var.set("Введи код на открывшейся странице Microsoft (код на экране браузера), затем дождись входа…"))
+            # The device-code page shows the code itself; poll for completion.
+            token = mc.wait_for_token()
+            name = mc.get_profile_name(token)
+            self.minecraft_token = token
+            self.minecraft_name = name
+            self.after(0, lambda: self._mc_logged_in(name))
+        except Exception as exc:  # noqa: BLE001
+            self.after(0, lambda e=str(exc): self.mc_var.set("Ошибка входа: %s" % e))
+
+    def _mc_logged_in(self, name):
+        self.mc_var.set("Вход выполнен: %s. Теперь выбери скин и нажми «Установить»." % name)
+        self.mc_apply_btn.state(["!disabled"])
+        self.mc_login_btn.config(text="Войти снова (другой аккаунт)")
+
+    def _on_mc_apply(self):
+        if not self.minecraft_token:
+            messagebox.showwarning(APP_NAME, "Сначала войди в Microsoft.")
+            return
+        if not self.current_skins or self.selected >= len(self.current_skins):
+            messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин.")
+            return
+        item = self.current_skins[self.selected]
+        if item is None:
+            return
+        path = item[0]
+        self.mc_var.set("Загружаю скин на аккаунт %s…" % self.minecraft_name)
+        threading.Thread(target=self._mc_apply_thread, args=(path,), daemon=True).start()
+
+    def _mc_apply_thread(self, path):
+        try:
+            import minecraft_api as mc
+
+            mc.upload_skin(self.minecraft_token, path, model="classic")
+            self.after(0, lambda: self.mc_var.set("Скин установлен на аккаунт %s! Обновится в игре за минуту." % self.minecraft_name))
+        except Exception as exc:  # noqa: BLE001
+            self.after(0, lambda e=str(exc): self.mc_var.set("Не удалось установить скин: %s" % e))
+
+    def _on_close(self):
+        proc = self.worker_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self.destroy()
+
+
+def worker_entry(argv):
+    """--worker ... : run generation inside this same exe."""
+    # genworker must be importable from the bundled modules.
+    import genworker
+
+    return genworker.worker_main(argv)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        sys.exit(worker_entry(sys.argv[2:]))
+    app = SkinApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

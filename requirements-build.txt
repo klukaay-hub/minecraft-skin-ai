@@ -1,0 +1,6 @@
+# Build-time dependencies for the exe (installed by GitHub Actions).
+# Torch/diffusers are intentionally NOT here — the app downloads them
+# on first run (see downloader.py) to keep the exe small.
+numpy==1.26.4
+Pillow==10.4.0
+pyinstaller==6.10.0
