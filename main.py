@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -56,6 +56,38 @@ def app_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def _config_path() -> Path:
+    # Settings live next to the exe; the heavy downloads (runtime/model)
+    # can be redirected to another disk/folder via data_dir in this file.
+    return app_root() / "skinai_config.json"
+
+
+def load_data_root() -> Path:
+    """Folder holding runtime/ (Python+PyTorch) and model/ (~7 GB).
+
+    Defaults to the exe folder; the user can pick another disk in the UI
+    ("Место на диске и папка загрузки" -> "Выбрать…").
+    """
+    try:
+        cfg = json.loads(_config_path().read_text(encoding="utf-8"))
+        d = cfg.get("data_dir") or cfg.get("install_dir")
+        if d:
+            return Path(str(d))
+    except Exception:
+        pass
+    return app_root()
+
+
+def save_data_root(p: Path) -> None:
+    try:
+        _config_path().write_text(
+            json.dumps({"data_dir": str(p)}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 def exe_cmd() -> list:
@@ -105,6 +137,10 @@ class SkinApp(tk.Tk):
         self.configure(bg="#1e1e2e")
 
         self.root_path = app_root()
+        # root_path = exe folder (config + skins/); data_root = where the
+        # ~7 GB of downloads live (user-selectable, see load_data_root).
+        self.data_root = load_data_root()
+        self._skip_automigrate = False
         self.q: queue.Queue = queue.Queue()
         self.worker_proc = None
         self.busy = False
@@ -119,6 +155,7 @@ class SkinApp(tk.Tk):
 
         self._build_ui()
         self._refresh_storage_async()
+        self._refresh_free_label()
         self.after(80, self._poll_queue)
         threading.Thread(target=self._startup_checks, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -228,8 +265,18 @@ class SkinApp(tk.Tk):
         self.device_var = tk.StringVar(value="")
         ttk.Label(left, textvariable=self.device_var, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
-        box_clean = ttk.LabelFrame(left, text="Место на диске")
+        box_clean = ttk.LabelFrame(left, text="Место на диске и папка загрузки")
         box_clean.pack(fill="x", pady=(10, 0))
+        ttk.Label(box_clean, text="Папка для Python и модели (~7 ГБ скачивается сюда):",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(6, 2))
+        row_dir = ttk.Frame(box_clean)
+        row_dir.pack(fill="x", padx=8, pady=(0, 4))
+        self.data_dir_var = tk.StringVar(value=str(self.data_root))
+        ttk.Entry(row_dir, textvariable=self.data_dir_var).pack(side="left", fill="x", expand=True)
+        self.dir_btn = ttk.Button(row_dir, text="Выбрать…", command=self._on_choose_data_dir)
+        self.dir_btn.pack(side="left", padx=(6, 0))
+        self.free_var = tk.StringVar(value="")
+        ttk.Label(box_clean, textvariable=self.free_var, style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 2))
         self.storage_var = tk.StringVar(value="Скачанные файлы: проверяю…")
         ttk.Label(box_clean, textvariable=self.storage_var, style="Sub.TLabel").pack(anchor="w", padx=8, pady=(4, 2))
         self.clean_btn = ttk.Button(box_clean, text="🗑  Удалить скачанные файлы (Python + модель)",
@@ -285,7 +332,7 @@ class SkinApp(tk.Tk):
     def _startup_checks(self):
         from downloader import ensure_model, ensure_runtime, model_ready, pylibs_dir, runtime_ready
 
-        root = self.root_path
+        root = self.data_root
         pylibs = pylibs_dir(root)
 
         if not runtime_ready(root):
@@ -375,6 +422,14 @@ class SkinApp(tk.Tk):
             self.storage_var.set("Скачанные файлы удалены — место на диске освобождено")
             self.gen_btn.state(["disabled"])
             self.status_var.set("Готово: Python и модель удалены. Перезапусти приложение — при следующем запуске всё скачается заново.")
+        elif kind == "dir_changed":
+            new_str, moved = payload
+            self._after_dir_changed(new_str, moved)
+        elif kind == "dir_error":
+            self.dir_btn.state(["!disabled"])
+            self.gen_btn.state(["!disabled"])
+            self.status_var.set("Не удалось сменить папку загрузки.")
+            messagebox.showerror(APP_NAME, payload)
         elif kind == "fatal":
             self.status_var.set(payload)
             messagebox.showerror(APP_NAME, payload + "\n\nПроверь интернет и попробуй запустить ещё раз.")
@@ -441,8 +496,8 @@ class SkinApp(tk.Tk):
         self.status_var.set("Загружаю ИИ-модель на видеокарту (первый раз ~10 сек)…")
 
         args = [
-            "--pylibs", str(pylibs_dir(self.root_path)),
-            "--model", str(model_dir(self.root_path)),
+            "--pylibs", str(pylibs_dir(self.data_root)),
+            "--model", str(model_dir(self.data_root)),
             "--prompt", prompt,
             "--seed", str(seed),
             "--steps", str(int(self.steps_var.get())),
@@ -458,7 +513,7 @@ class SkinApp(tk.Tk):
     def _spawn_worker(self):
         from downloader import pylibs_dir
 
-        self.worker_proc = open_worker(pylibs_dir(self.root_path), self._gen_args)
+        self.worker_proc = open_worker(pylibs_dir(self.data_root), self._gen_args)
         self._worker_started = time.time()
         threading.Thread(target=self._read_worker, daemon=True).start()
 
@@ -622,7 +677,7 @@ class SkinApp(tk.Tk):
     def _storage_size_mb(self):
         total = 0
         for sub in ("runtime", "model"):
-            base = self.root_path / sub
+            base = self.data_root / sub
             if base.exists():
                 for p in base.rglob("*"):
                     if p.is_file():
@@ -651,13 +706,103 @@ class SkinApp(tk.Tk):
 
     def _cleanup_thread(self, freed_mb):
         for sub in ("runtime", "model"):
-            target = self.root_path / sub
+            target = self.data_root / sub
             try:
                 if target.exists():
                     shutil.rmtree(target, ignore_errors=True)
             except Exception:
                 pass
         self.q.put(("cleaned", freed_mb))
+
+    # ------------------------------------------------------- data folder
+    def _free_space_text(self, p: Path) -> str:
+        try:
+            probe = p
+            while not probe.exists() and probe.parent != probe:
+                probe = probe.parent
+            free = shutil.disk_usage(str(probe)).free
+            gb = free / 1024.0 ** 3
+            need = " — хватает (нужно ~7 ГБ)" if gb >= 7.5 else " — ВНИМАНИЕ: нужно ~7 ГБ!"
+            return "Свободно на диске: %.1f ГБ%s" % (gb, need)
+        except Exception:
+            return ""
+
+    def _refresh_free_label(self):
+        try:
+            self.free_var.set(self._free_space_text(self.data_root))
+        except Exception:
+            pass
+
+    def _on_choose_data_dir(self):
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
+        chosen = filedialog.askdirectory(
+            title="Выбери папку для скачивания Python и модели (~7 ГБ)",
+            initialdir=str(self.data_root),
+        )
+        if not chosen:
+            return
+        new_root = Path(chosen)
+        try:
+            if new_root.resolve() == self.data_root.resolve():
+                return
+        except Exception:
+            if str(new_root) == str(self.data_root):
+                return
+        free_txt = self._free_space_text(new_root)
+        if "ВНИМАНИЕ" in free_txt:
+            if not messagebox.askyesno(
+                APP_NAME,
+                "На выбранном диске может не хватить места.\n%s\n\nВсё равно выбрать эту папку?" % free_txt,
+            ):
+                return
+        self.status_var.set("Переношу скачанные файлы в новую папку (если они уже есть)…")
+        self.gen_btn.state(["disabled"])
+        self.dir_btn.state(["disabled"])
+        threading.Thread(target=self._migrate_data_thread, args=(new_root,), daemon=True).start()
+
+    def _migrate_data_thread(self, new_root: Path):
+        old_root = self.data_root
+        moved = []
+        try:
+            new_root.mkdir(parents=True, exist_ok=True)
+            for sub in ("runtime", "model"):
+                src = old_root / sub
+                dst = new_root / sub
+                if not src.exists():
+                    continue
+                if dst.exists():
+                    continue  # already present there; keep both, startup will use new one
+                shutil.move(str(src), str(dst))
+                moved.append(sub)
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("dir_error", "Не удалось перенести файлы: %s\nПапка загрузки не изменена." % exc))
+            return
+        self.data_root = new_root
+        save_data_root(new_root)
+        self.q.put(("dir_changed", (str(new_root), moved)))
+
+    def _after_dir_changed(self, new_str, moved):
+        self.data_dir_var.set(new_str)
+        self._refresh_free_label()
+        self.dir_btn.state(["!disabled"])
+        self._refresh_storage_async()
+        if moved:
+            self.status_var.set("Готово: файлы перенесены в %s. Перезапусти приложение, чтобы продолжить." % new_str)
+            messagebox.showinfo(
+                APP_NAME,
+                "Папка загрузки изменена на:\n%s\n\nПеренесено: %s.\n\n"
+                "Нажми «OK» и перезапусти приложение — оно продолжит работу уже с новым диском, без повторного скачивания."
+                % (new_str, ", ".join(moved)),
+            )
+        else:
+            self.status_var.set("Папка загрузки: %s. Перезапусти приложение." % new_str)
+            messagebox.showinfo(
+                APP_NAME,
+                "Папка загрузки изменена на:\n%s\n\nПерезапусти приложение — при первом запуске файлы скачаются уже в новую папку."
+                % new_str,
+            )
 
     def _on_save(self):
         if not self.current_skins or self.selected >= len(self.current_skins):
