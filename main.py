@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -317,6 +317,53 @@ class SkinApp(tk.Tk):
         self.preview_frame = ttk.Frame(box_prev)
         self.preview_frame.pack(fill="both", expand=True, padx=8, pady=8)
 
+        # ---- Edit existing skin by area + text ----
+        box_edit = ttk.LabelFrame(right, text="Редактировать готовый скин: область + описание")
+        box_edit.pack(fill="x", pady=(8, 0))
+        row_edit1 = ttk.Frame(box_edit)
+        row_edit1.pack(fill="x", padx=8, pady=(6, 4))
+        ttk.Button(row_edit1, text="Загрузить скин (.png 64×64)",
+                   command=self._on_load_edit_skin).pack(side="left")
+        ttk.Button(row_edit1, text="Весь скин целиком",
+                   command=self._on_edit_all).pack(side="left", padx=6)
+        ttk.Button(row_edit1, text="Очистить область",
+                   command=self._on_edit_clear).pack(side="left")
+        self.edit_info_var = tk.StringVar(value="Скин для редактирования не загружен.")
+        ttk.Label(box_edit, textvariable=self.edit_info_var, style="Sub.TLabel").pack(anchor="w", padx=8)
+        ttk.Label(box_edit, text="Кликай по клеткам атласа ниже (левая кнопка — отметить, правая — снять) — "
+                                 "модель изменит только отмеченную область. Нет скина? Сначала сгенерируй выше, он подхватится сам.",
+                  style="Sub.TLabel").pack(anchor="w", padx=8, pady=(2, 4))
+        row_parts = ttk.Frame(box_edit)
+        row_parts.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Label(row_parts, text="Быстрый выбор части:").pack(side="left", padx=(0, 4))
+        for _lbl, _part in (("Голова", "head"), ("Торс", "torso"), ("Правая рука", "right_arm"),
+                            ("Правая нога", "right_leg"), ("Всё тело", "all")):
+            ttk.Button(row_parts, text=_lbl,
+                       command=lambda p=_part: self._on_edit_part(p)).pack(side="left", padx=2)
+        self.edit_canvas = tk.Canvas(box_edit, height=198, bg="#14141f",
+                                     highlightthickness=1, highlightbackground="#3a3a55", cursor="crosshair")
+        self.edit_canvas.pack(fill="x", padx=8, pady=(0, 6))
+        self.edit_canvas.bind("<Button-1>", self._on_edit_canvas_click)
+        self.edit_canvas.bind("<B1-Motion>", self._on_edit_canvas_click)
+        self.edit_canvas.bind("<Button-3>", self._on_edit_canvas_erase)
+        self.edit_canvas.bind("<B3-Motion>", self._on_edit_canvas_erase)
+        self._edit_skin_path = None
+        self._edit_mask = None  # PIL 64x32 'L', 255 = edit here
+        self._edit_photo = None
+        self._edit_cell = 6  # pixels per skin cell on canvas (64*6=384 wide)
+        row_edit2 = ttk.Frame(box_edit)
+        row_edit2.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Label(row_edit2, text="Что изменить:").pack(side="left")
+        self.edit_prompt_var = tk.StringVar(value="red pirate coat instead of the current clothes")
+        ttk.Entry(row_edit2, textvariable=self.edit_prompt_var).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Label(row_edit2, text="Сила:").pack(side="left")
+        self.edit_strength_var = tk.DoubleVar(value=0.75)
+        ttk.Scale(row_edit2, from_=0.3, to=1.0, variable=self.edit_strength_var,
+                  orient="horizontal", length=110).pack(side="left", padx=4)
+        self.edit_btn = ttk.Button(box_edit, text="✏  Изменить отмеченную область по описанию",
+                                   style="Accent.TButton", command=self._on_edit_generate)
+        self.edit_btn.pack(fill="x", padx=8, pady=(2, 8))
+
         bottom = ttk.Frame(main)
         bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.save_btn = ttk.Button(bottom, text="💾  Сохранить выбранный скин (.png 64×64)",
@@ -486,6 +533,10 @@ class SkinApp(tk.Tk):
 
         self.busy = True
         self.gen_btn.state(["disabled"])
+        try:
+            self.edit_btn.state(["disabled"])
+        except Exception:
+            pass
         self.stop_btn.state(["disabled"])
         self.progress["value"] = 0
         self._stages_clear()
@@ -583,6 +634,10 @@ class SkinApp(tk.Tk):
     def _finish_generation(self):
         self.busy = False
         self.gen_btn.state(["!disabled"])
+        try:
+            self.edit_btn.state(["!disabled"])
+        except Exception:
+            pass
         self.stop_btn.state(["disabled"])
         if self.current_skins:
             self.save_btn.state(["!disabled"])
@@ -659,6 +714,11 @@ class SkinApp(tk.Tk):
         lbl.grid(row=row, column=col, padx=6, pady=6, sticky="n")
         lbl.bind("<Button-1>", lambda e, i=idx: self._select_variant(i))
         self.preview_labels.append((idx, lbl))
+        if idx == 0:
+            try:
+                self._edit_load_skin(str(skin_path))
+            except Exception:
+                pass
         if len(self.current_skins) == 1 and idx == 0:
             self._select_variant(0)
         self.save_btn.state(["!disabled"])
@@ -803,6 +863,186 @@ class SkinApp(tk.Tk):
                 "Папка загрузки изменена на:\n%s\n\nПерезапусти приложение — при первом запуске файлы скачаются уже в новую папку."
                 % new_str,
             )
+
+
+    # --------------------------------------------------- edit existing skin
+    def _edit_load_skin(self, path):
+        from PIL import Image
+        try:
+            skin = Image.open(str(path)).convert("RGBA")
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, "Не удалось открыть скин: %s" % exc)
+            return
+        if skin.size == (64, 32):
+            from skinlib import classic_to_modern
+            skin = classic_to_modern(skin)
+        elif skin.size != (64, 64):
+            messagebox.showwarning(APP_NAME, "Нужен скин 64×64 (или старый 64×32). Этот файл: %dx%d."
+                                 % (skin.size[0], skin.size[1]))
+            return
+        self._edit_skin_path = str(path)
+        from skinlib import modern_to_classic
+        self._edit_mask = Image.new("L", (64, 32), 0)
+        self._edit_base_classic = modern_to_classic(skin)
+        self.edit_info_var.set("Загружен: %s\nКликай по клеткам атласа, чтобы отметить область." % Path(str(path)).name)
+        self._draw_edit_canvas()
+
+    def _draw_edit_canvas(self):
+        try:
+            from PIL import Image, ImageTk
+            c = self.edit_canvas
+            c.delete("all")
+            cell = self._edit_cell
+            if getattr(self, "_edit_base_classic", None) is None:
+                c.create_text(10, 14, anchor="w", fill="#8be9a8", font=("Segoe UI", 10),
+                              text="Загрузи скин или сгенерируй новый — здесь появится атлас 64×32.")
+                return
+            base = self._edit_base_classic.resize((64 * cell, 32 * cell), Image.NEAREST)
+            self._edit_photo = ImageTk.PhotoImage(base)
+            c.create_image(0, 0, anchor="nw", image=self._edit_photo)
+            # grid
+            for x in range(0, 65):
+                c.create_line(x * cell, 0, x * cell, 32 * cell, fill="#000000", width=1)
+            for y in range(0, 33):
+                c.create_line(0, y * cell, 64 * cell, y * cell, fill="#000000", width=1)
+            # part labels (visual only)
+            for _txt, _lx, _ly in (("HEAD", 33, 1), ("R LEG", 1, 32), ("TORSO", 17, 32), ("R ARM", 41, 32)):
+                c.create_text(_lx * cell, (_ly + 32) * cell + 2, anchor="nw", fill="#9a9ab5",
+                              font=("Segoe UI", 7), text=_txt)
+            # mask overlay
+            if self._edit_mask is not None:
+                px = self._edit_mask.load()
+                for yy in range(32):
+                    for xx in range(64):
+                        if px[xx, yy]:
+                            c.create_rectangle(xx * cell, yy * cell, (xx + 1) * cell, (yy + 1) * cell,
+                                               fill="#ff3b6b", outline="", stipple="gray50")
+        except Exception:
+            pass
+
+    def _on_edit_canvas_click(self, event):
+        if getattr(self, "_edit_base_classic", None) is None or self._edit_mask is None:
+            return
+        cell = self._edit_cell
+        cx, cy = int(event.x // cell), int(event.y // cell)
+        if 0 <= cx < 64 and 0 <= cy < 32:
+            px = self._edit_mask.load()
+            px[cx, cy] = 255
+            self._draw_edit_canvas()
+
+    def _on_edit_part(self, part):
+        if getattr(self, "_edit_base_classic", None) is None or self._edit_mask is None:
+            messagebox.showwarning(APP_NAME, "Сначала загрузи скин для редактирования.")
+            return
+        from PIL import Image
+        from skinlib import CLASSIC
+        self._edit_mask = Image.new("L", (64, 32), 0)
+        if part == "all":
+            self._edit_mask = Image.new("L", (64, 32), 255)
+            self.edit_info_var.set("Отмечен весь скин целиком.")
+        else:
+            px = self._edit_mask.load()
+            for (x, y, w, h) in CLASSIC[part].values():
+                for yy in range(y, y + h):
+                    for xx in range(x, x + w):
+                        px[xx, yy] = 255
+            self.edit_info_var.set("Отмечена часть: %s. Опиши справа, что там изменить." % part)
+        self._draw_edit_canvas()
+
+    def _on_edit_canvas_erase(self, event):
+        if getattr(self, "_edit_base_classic", None) is None or self._edit_mask is None:
+            return
+        cell = self._edit_cell
+        cx, cy = int(event.x // cell), int(event.y // cell)
+        if 0 <= cx < 64 and 0 <= cy < 32:
+            px = self._edit_mask.load()
+            px[cx, cy] = 0
+            self._draw_edit_canvas()
+
+    def _on_edit_all(self):
+        if self._edit_mask is None:
+            messagebox.showwarning(APP_NAME, "Сначала загрузи скин.")
+            return
+        from PIL import Image
+        self._edit_mask = Image.new("L", (64, 32), 255)
+        self._draw_edit_canvas()
+        self.edit_info_var.set("Отмечен весь скин целиком.")
+
+    def _on_edit_clear(self):
+        if self._edit_mask is None:
+            return
+        from PIL import Image
+        self._edit_mask = Image.new("L", (64, 32), 0)
+        self._draw_edit_canvas()
+
+    def _on_load_edit_skin(self):
+        chosen = filedialog.askopenfilename(
+            title="Выбери готовый скин Minecraft",
+            filetypes=[("PNG скины", "*.png"), ("Все файлы", "*.*")],
+        )
+        if chosen:
+            self._edit_load_skin(chosen)
+
+    def _on_edit_generate(self):
+        if self.busy:
+            return
+        if not self._edit_skin_path:
+            messagebox.showwarning(APP_NAME, "Сначала загрузи скин для редактирования (или сгенерируй новый — он подхватится сам).")
+            return
+        prompt = self.edit_prompt_var.get().strip()
+        if not prompt:
+            messagebox.showwarning(APP_NAME, "Напиши, что изменить, например: \"black tricorn hat instead of the current hat\"")
+            return
+        if self._edit_mask is None or not any(self._edit_mask.getdata()):
+            if not messagebox.askyesno(APP_NAME, "Область не отмечена. Редактировать весь скин целиком?"):
+                return
+            self._on_edit_all()
+        from downloader import model_dir, pylibs_dir
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        mask_path = outdir / "edit_mask.png"
+        try:
+            if Path(self._edit_skin_path).resolve() == mask_path.resolve():
+                mask_path = outdir / "edit_mask_current.png"
+        except Exception:
+            pass
+        self._edit_mask.save(mask_path)
+        try:
+            seed = int(self.seed_var.get().strip() or "0")
+        except ValueError:
+            seed = 0
+        if seed == 0:
+            seed = int(time.time()) % 1000000000
+        self.current_skins = []
+        self.selected = 0
+        self._clear_previews()
+        self._img_refs = []
+        self.busy = True
+        self.gen_btn.state(["disabled"])
+        self.edit_btn.state(["disabled"])
+        self.stop_btn.state(["disabled"])
+        self.progress["value"] = 0
+        self._stages_clear()
+        self._stages_log("• Редактирую готовый скин по описанию: %s" % prompt[:80])
+        self._stages_log("• Исходник: %s" % self._edit_skin_path)
+        self.status_var.set("Редактирую отмеченную область скина…")
+        args = [
+            "--pylibs", str(pylibs_dir(self.data_root)),
+            "--model", str(model_dir(self.data_root)),
+            "--prompt", prompt,
+            "--seed", str(seed),
+            "--steps", str(int(self.steps_var.get())),
+            "--guidance", "%.2f" % self.guidance_var.get(),
+            "--count", str(int(self.count_var.get())),
+            "--outdir", str(outdir),
+            "--edit-skin", str(self._edit_skin_path),
+            "--edit-mask", str(mask_path),
+            "--edit-strength", "%.2f" % float(self.edit_strength_var.get()),
+        ]
+        self._gen_args = args
+        self._gen_outdir = outdir
+        self._gen_count = int(self.count_var.get())
+        self._spawn_worker()
 
     def _on_save(self):
         if not self.current_skins or self.selected >= len(self.current_skins):

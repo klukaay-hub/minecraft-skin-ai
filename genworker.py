@@ -42,6 +42,9 @@ def worker_main(argv):
     parser.add_argument("--guidance", type=float, default=7.5)
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--outdir", default="")
+    parser.add_argument("--edit-skin", default="")
+    parser.add_argument("--edit-mask", default="")
+    parser.add_argument("--edit-strength", type=float, default=0.75)
     args = parser.parse_args(argv)
 
     try:
@@ -66,8 +69,8 @@ def worker_main(argv):
             _log("DONE")
             return 0
 
-        from diffusers import StableDiffusionPipeline
-        from skinlib import generated_to_skin
+        from diffusers import StableDiffusionImg2ImgPipeline, StableDiffusionPipeline
+        from skinlib import composite_edit, generated_to_skin, skin_to_atlas768
 
         _log("STAGE", "device", "Устройство: %s" % ("CUDA (GPU)" if cuda_ok else "CPU"))
         if cuda_ok:
@@ -88,6 +91,40 @@ def worker_main(argv):
         )
         _log("STAGE", "model_to_device", "Переношу модель на %s…" % ("GPU" if cuda_ok else "CPU"))
         pipe.to(device)
+        # NOTE: the downloaded UNet has in_channels=4 (a normal SD1.5 UNet),
+        # while StableDiffusionInpaintPipeline expects a 9-channel inpainting
+        # UNet. So editing reuses THIS pipeline as img2img: the existing skin
+        # atlas is the init image, and pixels outside the mask are restored
+        # from the original afterwards (see composite_edit). No extra weights.
+        img2img_pipe = None
+        if args.edit_skin:
+            _log("STAGE", "model_to_device", "Готовлю режим редактирования готового скина (img2img, та же модель)…")
+            img2img_pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
+                args.model,
+                torch_dtype=dtype,
+                local_files_only=True,
+                use_safetensors=True,
+                safety_checker=None,
+                feature_extractor=None,
+            )
+            img2img_pipe.to(device)
+            try:
+                img2img_pipe.enable_attention_slicing()
+            except Exception:
+                pass
+            try:
+                img2img_pipe.enable_vae_slicing()
+            except Exception:
+                pass
+            try:
+                img2img_pipe.set_progress_bar_config(disable=True)
+            except Exception:
+                pass
+            # The plain txt2img pipe is not needed in edit mode; free its VRAM.
+            del pipe
+            pipe = None
+            if cuda_ok:
+                torch.cuda.empty_cache()
         try:
             pipe.enable_attention_slicing()
         except Exception:
@@ -125,21 +162,51 @@ def worker_main(argv):
                     k = args.steps
                 _log("STEP", _i, k, args.steps)
 
-            _log("STAGE", "diffusion_start", "Диффузия: %d шагов (вариант %d)" % (args.steps, i + 1))
-            result = pipe(
-                prompt=args.prompt,
-                negative_prompt=negative,
-                height=768,
-                width=768,
-                num_inference_steps=args.steps,
-                guidance_scale=args.guidance,
-                generator=gen,
-                callback=_cb,
-            )
-            _log("STAGE", "decode", "Декодирую картинку 768×768…")
-            raw = result.images[0].convert("RGB")
-            _log("STAGE", "extract", "Вырезаю скин 64×64 и конвертирую в современный формат…")
-            skin = generated_to_skin(raw)
+            if args.edit_skin:
+                _log("STAGE", "diffusion_start", "Редактирую готовый скин по описанию: %d шагов (вариант %d)" % (args.steps, i + 1))
+                from PIL import Image as _PILImage
+                orig_skin = _PILImage.open(args.edit_skin).convert("RGBA")
+                if orig_skin.size == (64, 32):
+                    from skinlib import classic_to_modern as _c2m
+                    orig_skin = _c2m(orig_skin)
+                mask_img = _PILImage.open(args.edit_mask).convert("L") if args.edit_mask else None
+                atlas = skin_to_atlas768(orig_skin)
+                whole = mask_img is None or not any(mask_img.getdata())
+                _log("STAGE", "encode_prompt", "Готовлю исходный скин%s…" % ("" if whole else " и маску области"))
+                result = img2img_pipe(
+                    prompt=args.prompt,
+                    negative_prompt=negative,
+                    image=atlas,
+                    strength=float(args.edit_strength),
+                    num_inference_steps=args.steps,
+                    guidance_scale=args.guidance,
+                    generator=gen,
+                    callback=_cb,
+                )
+                _log("STAGE", "decode", "Декодирую отредактированную картинку 768×768…")
+                raw = result.images[0].convert("RGB")
+                _log("STAGE", "extract", "Собираю скин: меняю только выбранную область, остальное оставляю как было…")
+                edited_modern = generated_to_skin(raw)
+                if whole:
+                    skin = edited_modern
+                else:
+                    skin = composite_edit(orig_skin, edited_modern, mask_img)
+            else:
+                _log("STAGE", "diffusion_start", "Диффузия: %d шагов (вариант %d)" % (args.steps, i + 1))
+                result = pipe(
+                    prompt=args.prompt,
+                    negative_prompt=negative,
+                    height=768,
+                    width=768,
+                    num_inference_steps=args.steps,
+                    guidance_scale=args.guidance,
+                    generator=gen,
+                    callback=_cb,
+                )
+                _log("STAGE", "decode", "Декодирую картинку 768×768…")
+                raw = result.images[0].convert("RGB")
+                _log("STAGE", "extract", "Вырезаю скин 64×64 и конвертирую в современный формат…")
+                skin = generated_to_skin(raw)
 
             raw_path = os.path.join(args.outdir, "gen_%d.png" % i)
             skin_path = os.path.join(args.outdir, "skin_%d.png" % i)

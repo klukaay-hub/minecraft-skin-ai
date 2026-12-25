@@ -226,3 +226,100 @@ def render_front_preview(skin64: Image.Image, scale: int = 10) -> Image.Image:
     place(R_LEG_FRONT, 4, 20)   # legs: y20..32
     place(L_LEG_FRONT, 8, 20)
     return canvas
+
+
+# ---------------------------------------------------------------------------
+# Edit mode: modern 64x64 skin -> classic 64x32 -> 768x768 atlas image
+# (the format the model was trained on), so a ready skin can be fed back
+# into the model for img2img / inpainting edits.
+# ---------------------------------------------------------------------------
+
+def modern_to_classic(modern):
+    """Modern 64x64 RGBA -> classic 64x32 RGBA (right limbs kept as-is)."""
+    classic = Image.new("RGBA", (64, 32), (0, 0, 0, 0))
+    for face in FACES:
+        _paste(modern, MODERN_HEAD[face], classic, CLASSIC["head"][face])
+        _paste(modern, MODERN_TORSO[face], classic, CLASSIC["torso"][face])
+        _paste(modern, MODERN_RIGHT_ARM[face], classic, CLASSIC["right_arm"][face])
+        _paste(modern, MODERN_RIGHT_LEG[face], classic, CLASSIC["right_leg"][face])
+    return classic
+
+
+def skin_to_atlas768(modern, bg=(141, 142, 144)):
+    """Modern 64x64 skin -> 768x768 RGB image the model expects.
+
+    Top half (768x384): classic 64x32 atlas upscaled x12 (NEAREST).
+    Unused cells filled with neutral grey like real model outputs.
+    Bottom half: plain background.
+    """
+    classic = modern_to_classic(modern.convert("RGBA"))
+    top = classic.resize((768, 384), Image.NEAREST)
+    canvas = Image.new("RGB", (768, 768), bg)
+    bg_img = Image.new("RGBA", (768, 384), bg + (255,))
+    bg_img.alpha_composite(top)
+    canvas.paste(bg_img.convert("RGB"), (0, 0))
+    return canvas
+
+
+def classic_mask768(mask64x32):
+    """64x32 L mask (255 = edit here) -> 768x384 L mask for the top half."""
+    return mask64x32.convert("L").resize((768, 384), Image.NEAREST)
+
+
+def _limb_mask_hit(mask, part):
+    """True if any classic-layout pixel of `part` is marked in the mask."""
+    m = np.asarray(mask.convert("L")) > 127
+    for (x, y, w, h) in CLASSIC[part].values():
+        if m[y:y + h, x:x + w].any():
+            return True
+    return False
+
+
+def _classic_to_modern_mask(mask64x32):
+    """Classic 64x32 edit mask -> modern 64x64 mask (same part/face mapping).
+
+    Left limbs inherit the mask of their right counterpart, because a classic
+    skin stores only one (right) copy and the modern left copy is its mirror.
+    """
+    m = np.zeros((64, 64), dtype=bool)
+    src = np.asarray(mask64x32.convert("L")) > 127
+    def take(part_dict, modern_dict):
+        for face in FACES:
+            sx, sy, sw, sh = part_dict[face]
+            dx, dy, dw, dh = modern_dict[face]
+            m[dy:dy + dh, dx:dx + dw] = src[sy:sy + sh, sx:sx + sw]
+    take(CLASSIC["head"], MODERN_HEAD)
+    take(CLASSIC["torso"], MODERN_TORSO)
+    take(CLASSIC["right_arm"], MODERN_RIGHT_ARM)
+    take(CLASSIC["right_leg"], MODERN_RIGHT_LEG)
+    # Left limbs mirror the right ones.
+    mirror = {"front": "front", "back": "back", "left": "right", "right": "left",
+              "top": "top", "bottom": "bottom"}
+    for face in FACES:
+        sx, sy, sw, sh = CLASSIC["right_leg"][mirror[face]]
+        dx, dy, dw, dh = MODERN_LEFT_LEG[face]
+        m[dy:dy + dh, dx:dx + dw] = src[sy:sy + sh, sx:sx + sw]
+        sx, sy, sw, sh = CLASSIC["right_arm"][mirror[face]]
+        dx, dy, dw, dh = MODERN_LEFT_ARM[face]
+        m[dy:dy + dh, dx:dx + dw] = src[sy:sy + sh, sx:sx + sw]
+    return m
+
+
+def composite_edit(original_modern, edited_modern, mask64x32):
+    """Original modern skin with edited pixels taken ONLY inside the mask.
+
+    The mask lives in classic 64x32 space. It is expanded to modern 64x64
+    (left limbs inherit their right counterpart's mask). Every modern pixel
+    outside that expanded mask is copied from the original bit-for-bit —
+    including second layers and a distinct modern left limb when its right
+    counterpart was not edited. Inside the mask the pixel comes from the
+    edited skin (which the generator pipeline emits with transparent second
+    layers, matching a fresh generation).
+    """
+    mask = mask64x32.convert("L")
+    m = _classic_to_modern_mask(mask)
+    orig = np.asarray(original_modern.convert("RGBA")).copy()
+    edit = np.asarray(edited_modern.convert("RGBA"))
+    out = orig.copy()
+    out[m] = edit[m]
+    return Image.fromarray(out, "RGBA")
