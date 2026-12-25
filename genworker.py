@@ -45,6 +45,14 @@ def worker_main(argv):
     parser.add_argument("--edit-skin", default="")
     parser.add_argument("--edit-mask", default="")
     parser.add_argument("--edit-strength", type=float, default=0.75)
+    # Neural finish (v1.4): same SD1.5 model polishes a pixel-assembled skin.
+    # --finish-mode overlay: model repaints clothing on --finish-parts faces,
+    #   then the second layer is rebuilt from the polished base.
+    # --finish-mode merge: model blends seams of donor parts only.
+    parser.add_argument("--finish-mode", default="")
+    parser.add_argument("--finish-parts", default="")
+    parser.add_argument("--finish-expand", type=int, default=1)
+    parser.add_argument("--finish-shade", type=float, default=0.82)
     args = parser.parse_args(argv)
 
     try:
@@ -70,7 +78,8 @@ def worker_main(argv):
             return 0
 
         from diffusers import StableDiffusionImg2ImgPipeline, StableDiffusionPipeline
-        from skinlib import composite_edit, generated_to_skin, skin_to_atlas768
+        from skinlib import (assemble_neural_merge, assemble_neural_overlay,
+                             composite_edit, generated_to_skin, skin_to_atlas768)
 
         _log("STAGE", "device", "Устройство: %s" % ("CUDA (GPU)" if cuda_ok else "CPU"))
         if cuda_ok:
@@ -97,7 +106,7 @@ def worker_main(argv):
         # atlas is the init image, and pixels outside the mask are restored
         # from the original afterwards (see composite_edit). No extra weights.
         img2img_pipe = None
-        if args.edit_skin:
+        if args.edit_skin or args.finish_mode:
             _log("STAGE", "model_to_device", "Готовлю режим редактирования готового скина (img2img, та же модель)…")
             img2img_pipe = StableDiffusionImg2ImgPipeline.from_pretrained(
                 args.model,
@@ -162,7 +171,7 @@ def worker_main(argv):
                     k = args.steps
                 _log("STEP", _i, k, args.steps)
 
-            if args.edit_skin:
+            if args.edit_skin or args.finish_mode:
                 _log("STAGE", "diffusion_start", "Редактирую готовый скин по описанию: %d шагов (вариант %d)" % (args.steps, i + 1))
                 from PIL import Image as _PILImage
                 orig_skin = _PILImage.open(args.edit_skin).convert("RGBA")
@@ -187,7 +196,16 @@ def worker_main(argv):
                 raw = result.images[0].convert("RGB")
                 _log("STAGE", "extract", "Собираю скин: меняю только выбранную область, остальное оставляю как было…")
                 edited_modern = generated_to_skin(raw)
-                if whole:
+                if args.finish_mode == "overlay":
+                    parts = tuple(p for p in args.finish_parts.split(",") if p)
+                    _log("STAGE", "extract", "Нейросеть довела одежду, перестраиваю второй слой по обновлённой основе…")
+                    skin = assemble_neural_overlay(orig_skin, edited_modern, parts,
+                                                   expand=args.finish_expand, shade=args.finish_shade)
+                elif args.finish_mode == "merge":
+                    parts = tuple(p for p in args.finish_parts.split(",") if p)
+                    _log("STAGE", "extract", "Нейросеть сгладила стыки частей, возвращаю доноров как есть вне швов…")
+                    skin = assemble_neural_merge(orig_skin, edited_modern, parts)
+                elif whole:
                     skin = edited_modern
                 else:
                     skin = composite_edit(orig_skin, edited_modern, mask_img)

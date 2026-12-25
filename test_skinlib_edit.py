@@ -183,4 +183,53 @@ prev_over = np.asarray(render_front_preview(built, scale=2))
 assert prev_plain.shape == prev_over.shape
 assert not (prev_plain==prev_over).all(), "preview ignores second layer"
 print("preview overlay OK")
+
+# 12) neural-finish masks: classic space, only requested/donor parts
+from skinlib import overlay_neural_mask, merge_neural_mask, assemble_neural_overlay, assemble_neural_merge
+from skinlib import CLASSIC as _CL
+om = np.asarray(overlay_neural_mask(("torso",), dilate=0)) > 127
+tx, ty, tw, th = _CL["torso"]["front"]
+assert om[ty:ty+th, tx:tx+tw].all(), "overlay mask misses torso front"
+hx, hy, hw, hh = _CL["head"]["front"]
+assert not om[hy:hy+hh, hx:hx+hw].any(), "overlay mask leaks into head"
+mm = np.asarray(merge_neural_mask(("head",), dilate=0)) > 127
+assert mm[hy:hy+hh, hx:hx+hw].all() and not mm[ty:ty+th, tx:tx+tw].any()
+print("neural masks OK")
+
+# 13) neural overlay assembly: polished base inside mask, base preserved
+#     outside, second layer rebuilt from the polished base (not the old one)
+flat2 = make_flat_skin()
+assembled = build_second_layer(flat2, expand=1, parts=("torso",))
+polished = Image.new("RGBA", (64,64), (30,30,30,255))  # fake neural output
+final = assemble_neural_overlay(assembled, polished, ("torso",), expand=1, shade=0.82)
+fa2, fin = np.asarray(flat2), np.asarray(final)
+x,y,w,h = MODERN_HEAD["front"]
+assert (fin[y:y+h,x:x+w]==fa2[y:y+h,x:x+w]).all(), "neural overlay repainted untouched head"
+x,y,w,h = MODERN_TORSO["front"]
+assert (fin[y:y+h,x:x+w]==np.asarray(polished)[y:y+h,x:x+w]).all(), "polished torso not accepted"
+assert overlay_pixels(final, "torso") > 0, "overlay not rebuilt after polish"
+# rebuilt overlay must follow the POLISHED colour (30*0.82=24), not the old blue
+_, over = OVERLAY_PARTS["torso"]
+ox,oy,ow,oh = over["front"]
+front_over = fin[oy:oy+oh, ox:ox+ow]
+opaque = front_over[front_over[:, :, 3] > 0]
+assert len(opaque) and (opaque[:, 0] <= 30).all(), "overlay still follows pre-polish base"
+print("neural overlay assembly OK")
+
+# 14) neural merge assembly: donor interiors preserved bit-for-bit, only the
+#     1-px seam ring of donor faces may take polished pixels, untouched
+#     base parts preserved completely
+base14 = make_flat_skin()
+donor14 = Image.new("RGBA", (64,64), (250,250,250,255))
+assembled14 = merge_skins(base14, {"head": donor14})
+polished14 = Image.new("RGBA", (64,64), (5,5,5,255))
+final14 = assemble_neural_merge(assembled14, polished14, ("head",))
+f14, a14, b14 = np.asarray(final14), np.asarray(assembled14), np.asarray(base14)
+x,y,w,h = MODERN_HEAD["front"]
+sub14 = f14[y:y+h,x:x+w]
+assert (sub14[1:-1,1:-1]==a14[y:y+h,x:x+w][1:-1,1:-1]).all(), "donor interior repainted by neural finish"
+assert (sub14[0,:]==np.asarray(polished14)[y:y+h,x:x+w][0,:]).all(), "seam ring did not accept polished pixels"
+x,y,w,h = MODERN_TORSO["front"]
+assert (f14[y:y+h,x:x+w]==b14[y:y+h,x:x+w]).all(), "untouched torso changed by neural finish"
+print("neural merge assembly OK")
 print("ALL TESTS PASSED")

@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -364,8 +364,8 @@ class SkinApp(tk.Tk):
                                    style="Accent.TButton", command=self._on_edit_generate)
         self.edit_btn.pack(fill="x", padx=8, pady=(2, 8))
 
-        # ---- Second layer (overlay) built from the base skin ----
-        box_over = ttk.LabelFrame(right, text="Второй слой (шапка / куртка / рукава / штаны) — своим алгоритмом, без модели")
+        # ---- Second layer: procedural build + optional neural finish ----
+        box_over = ttk.LabelFrame(right, text="Второй слой (шапка / куртка / рукава / штаны): алгоритм + нейросеть")
         box_over.pack(fill="x", pady=(8, 0))
         row_over1 = ttk.Frame(box_over)
         row_over1.pack(fill="x", padx=8, pady=(6, 2))
@@ -385,13 +385,17 @@ class SkinApp(tk.Tk):
             _v = tk.BooleanVar(value=True)
             self.over_parts[_part] = _v
             ttk.Checkbutton(row_over2, text=_lbl, variable=_v).pack(side="left", padx=3)
+        self.over_neural_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row_over2, text="Довести нейросетью",
+                        variable=self.over_neural_var).pack(side="left", padx=(10, 0))
         row_over3 = ttk.Frame(box_over)
         row_over3.pack(fill="x", padx=8, pady=(2, 4))
         ttk.Button(row_over3, text="Построить второй слой",
                    command=self._on_build_overlay).pack(side="left")
         ttk.Button(row_over3, text="Убрать второй слой",
                    command=self._on_clear_overlay).pack(side="left", padx=6)
-        ttk.Label(box_over, text="Работает на выбранном/сгенерированном скине или на загруженном в редакторе выше. "
+        ttk.Label(box_over, text="Сначала алгоритм строит контур, затем та же SD 1.5 перерисовывает одежду на этих частях "
+                                 "и второй слой перестраивается по обновлённой основе. Без галочки — только быстрый алгоритм. "
                                  "В игре второй слой включается в настройках скина.",
                   style="Sub.TLabel").pack(anchor="w", padx=8, pady=(0, 6))
 
@@ -414,6 +418,9 @@ class SkinApp(tk.Tk):
                        command=lambda pp=_part: self._on_merge_pick(pp)).pack(side="left")
             ttk.Button(_row, text="✕",
                        command=lambda pp=_part: self.merge_vars[pp].set("")).pack(side="left", padx=(4, 0))
+        self.merge_neural_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box_merge, text="Довести нейросетью: сгладить стыки между частями (доноры вне швов не перерисовываются)",
+                        variable=self.merge_neural_var).pack(anchor="w", padx=8, pady=(4, 0))
         ttk.Button(box_merge, text="Собрать объединённый скин",
                    style="Accent.TButton", command=self._on_merge_build).pack(fill="x", padx=8, pady=(6, 8))
 
@@ -694,8 +701,14 @@ class SkinApp(tk.Tk):
         self.stop_btn.state(["disabled"])
         if self.current_skins:
             self.save_btn.state(["!disabled"])
-            self.status_var.set("Готово! Выбери вариант кликом и сохрани PNG 64×64.")
-            self._stages_log("✓ Готово: сгенерировано вариантов — %d. Выбери вариант кликом." % len([s for s in self.current_skins if s]))
+            finish_label = getattr(self, "_finish_label", None)
+            if finish_label:
+                self.status_var.set(finish_label)
+                self._stages_log("✓ " + finish_label)
+            else:
+                self.status_var.set("Готово! Выбери вариант кликом и сохрани PNG 64×64.")
+                self._stages_log("✓ Готово: сгенерировано вариантов — %d. Выбери вариант кликом." % len([s for s in self.current_skins if s]))
+            self._finish_label = None
         self.progress["value"] = 100 if self.current_skins else self.progress["value"]
 
     # ------------------------------------------------------------- stages log
@@ -1200,6 +1213,9 @@ class SkinApp(tk.Tk):
         if not parts:
             messagebox.showwarning(APP_NAME, "Отметь хотя бы одну часть: голову, торс, руки или ноги.")
             return
+        if getattr(self, "over_neural_var", None) is not None and self.over_neural_var.get():
+            self._start_neural_finish(skin, "overlay", parts)
+            return
         try:
             from skinlib import build_second_layer
             result = build_second_layer(
@@ -1273,11 +1289,92 @@ class SkinApp(tk.Tk):
             return
         try:
             from skinlib import merge_skins
-            result = merge_skins(base, donors)
+            assembled = merge_skins(base, donors)
+            if getattr(self, "merge_neural_var", None) is not None and self.merge_neural_var.get():
+                self._start_neural_finish(assembled, "merge", tuple(sorted(donors)))
+                return
+            result = assembled
             names = ", ".join(sorted(donors))
             self._show_result_skin(result, "Объединённый скин собран. Заменённые части: %s. Теперь сохрани PNG." % names)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_NAME, "Не удалось объединить скины: %s" % exc)
+
+    def _start_neural_finish(self, skin, mode, parts):
+        """Run the same SD1.5 (img2img) to polish an assembled skin.
+
+        `skin` is already pixel-exact (procedural overlay or donor merge).
+        The worker only accepts model pixels inside the neural mask, so the
+        assembled parts can never be repainted away.
+        """
+        from downloader import model_dir, pylibs_dir
+        from skinlib import overlay_neural_mask, merge_neural_mask
+
+        outdir = self.root_path / "skins"
+        outdir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        src_path = outdir / ("finish_src_%s.png" % stamp)
+        mask_path = outdir / ("finish_mask_%s.png" % stamp)
+        skin.convert("RGBA").save(src_path)
+        if mode == "overlay":
+            mask = overlay_neural_mask(parts, dilate=1)
+            prompt = ("minecraft skin texture, detailed pixel-art clothing: "
+                      "hat, jacket, sleeves and pants with clear folds, seams and trim, "
+                      "matching the existing outfit colors and style")
+            log_line = "• Нейросеть доводит второй слой: перерисовывает одежду, затем второй слой перестраивается по основе…"
+        else:
+            mask = merge_neural_mask(parts, dilate=1)
+            prompt = ("minecraft skin texture, seamless pixel-art outfit, "
+                      "smoothly blended clothing between head, torso, arms and legs, "
+                      "consistent colors and style across all body parts")
+            log_line = "• Нейросеть доводит объединение: сглаживает стыки между частями…"
+        mask.save(mask_path)
+        try:
+            seed = int(self.seed_var.get().strip() or "0")
+        except ValueError:
+            seed = 0
+        if seed == 0:
+            seed = int(time.time()) % 1000000000
+        self._finish_mode = mode
+        self._finish_label = ("Второй слой доведён нейросетью и перестроен по обновлённой одежде. "
+                              "Сохрани PNG и включи второй слой в настройках скина в игре."
+                              if mode == "overlay" else
+                              "Объединённый скин собран и доведён нейросетью: стыки сглажены, доноры сохранены. Теперь сохрани PNG.")
+        self.current_skins = []
+        self.selected = 0
+        self._clear_previews()
+        self._img_refs = []
+        self.busy = True
+        self.gen_btn.state(["disabled"])
+        try:
+            self.edit_btn.state(["disabled"])
+        except Exception:
+            pass
+        self.stop_btn.state(["disabled"])
+        self.progress["value"] = 0
+        self._stages_clear()
+        self._stages_log(log_line)
+        self.status_var.set("Нейросеть доводит скин…")
+        args = [
+            "--pylibs", str(pylibs_dir(self.data_root)),
+            "--model", str(model_dir(self.data_root)),
+            "--prompt", prompt,
+            "--seed", str(seed),
+            "--steps", str(int(self.steps_var.get())),
+            "--guidance", "%.2f" % self.guidance_var.get(),
+            "--count", "1",
+            "--outdir", str(outdir),
+            "--edit-skin", str(src_path),
+            "--edit-mask", str(mask_path),
+            "--edit-strength", "0.45" if mode == "merge" else "0.55",
+            "--finish-mode", mode,
+            "--finish-parts", ",".join(parts),
+            "--finish-expand", str(int(self.over_expand_var.get())),
+            "--finish-shade", "%.2f" % float(self.over_shade_var.get()),
+        ]
+        self._gen_args = args
+        self._gen_outdir = outdir
+        self._gen_count = 1
+        self._spawn_worker()
 
     def _on_open_folder(self):
         folder = self.root_path / "skins"

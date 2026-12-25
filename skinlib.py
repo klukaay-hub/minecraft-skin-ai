@@ -549,3 +549,116 @@ def merge_skins(base, donors):
                 _paste(donor, MODERN_RIGHT_LEG_PANTS[_MIRROR_FACE[face]], out,
                        MODERN_LEFT_LEG_PANTS[face], flip=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Neural finish (v1.4): the SAME SD1.5 model polishes a result that was
+# assembled pixel-exactly first (procedural second layer / donor merge).
+# The diffusion model only understands the classic 64x32 base layer, so:
+#   * the neural mask covers the base faces of the requested parts (the
+#     model repaints clothing details there, which the procedural overlay
+#     then follows), and
+#   * the final assembly keeps the model output inside that mask, restores
+#     every other base pixel from the assembled skin bit-for-bit, and
+#     re-derives the second layer from the polished base. Donor parts and
+#     untouched parts therefore can never be repainted away.
+# ---------------------------------------------------------------------------
+
+def _dilate_bool(mask, steps=1):
+    m = mask.copy()
+    for _ in range(max(0, int(steps))):
+        dil = m.copy()
+        dil[1:, :] |= m[:-1, :]
+        dil[:-1, :] |= m[1:, :]
+        dil[:, 1:] |= m[:, :-1]
+        dil[:, :-1] |= m[:, 1:]
+        m = dil
+    return m
+
+
+def _modern_part_mask(parts, include_overlay=False):
+    m = np.zeros((64, 64), dtype=bool)
+    for part in parts:
+        if part not in MODERN_PARTS:
+            continue
+        for (x, y, w, h) in MODERN_PARTS[part].values():
+            m[y:y + h, x:x + w] = True
+        if include_overlay and part in OVERLAY_PARTS:
+            for (x, y, w, h) in OVERLAY_PARTS[part][1].values():
+                m[y:y + h, x:x + w] = True
+    return m
+
+
+def _modern_mask_to_classic(mask64):
+    """Modern 64x64 bool mask -> classic 64x32 L image (right limbs)."""
+    out = np.zeros((32, 64), dtype=np.uint8)
+    pairs = ((MODERN_HEAD, CLASSIC["head"]), (MODERN_TORSO, CLASSIC["torso"]),
+             (MODERN_RIGHT_ARM, CLASSIC["right_arm"]), (MODERN_RIGHT_LEG, CLASSIC["right_leg"]))
+    for modern_map, classic_map in pairs:
+        for face in FACES:
+            sx, sy, sw, sh = modern_map[face]
+            dx, dy, dw, dh = classic_map[face]
+            out[dy:dy + dh, dx:dx + dw] = np.where(mask64[sy:sy + sh, sx:sx + sw], 255, 0)
+    return Image.fromarray(out, "L")
+
+
+def overlay_neural_mask(parts, dilate=1):
+    """Classic-space mask of base faces whose clothing the model may polish
+    when it invents the second layer (hat/jacket/sleeve/pants areas)."""
+    m = _modern_part_mask(parts, include_overlay=False)
+    return _modern_mask_to_classic(_dilate_bool(m, dilate))
+
+
+def merge_neural_mask(donor_parts, dilate=1):
+    """Classic-space mask around merged donor parts: the model may only
+    blend the seams of these parts; everything else stays bit-for-bit."""
+    m = _modern_part_mask(donor_parts, include_overlay=False)
+    return _modern_mask_to_classic(_dilate_bool(m, dilate))
+
+
+def _modern_border_mask(parts):
+    """Modern bool mask of the 1-px border ring of each donor part's faces
+    (the actual seams where parts meet), interiors excluded."""
+    m = np.zeros((64, 64), dtype=bool)
+    for part in parts:
+        if part not in MODERN_PARTS:
+            continue
+        for (x, y, w, h) in MODERN_PARTS[part].values():
+            m[y, x:x + w] = True
+            if h > 1:
+                m[y + h - 1, x:x + w] = True
+            m[y:y + h, x] = True
+            if w > 1:
+                m[y:y + h, x + w - 1] = True
+    return m
+
+
+def assemble_neural_overlay(assembled, polished_classic_modern, parts, expand=1, shade=0.82):
+    """Final second layer after neural polish.
+
+    Base pixels come from the polished skin inside the classic mask of
+    `parts` (expanded to modern, left limbs mirror right) and from the
+    assembled skin everywhere else. The second layer is then rebuilt from
+    that final base, so hat/jacket/sleeves/pants always follow the
+    neural-polished clothing instead of the pre-polish outline.
+    """
+    mask = overlay_neural_mask(parts, dilate=0)
+    base = composite_edit(assembled, polished_classic_modern, mask)
+    return build_second_layer(base, expand=expand, shade=shade, parts=parts)
+
+
+def assemble_neural_merge(assembled, polished_classic_modern, donor_parts):
+    """Final merged skin after neural seam blending.
+
+    Donor interiors (and their second layers) come from the pixel-exact
+    assembly; the polished model output is accepted only on the 1-px
+    border ring of donor faces — the seams where parts meet. Everything
+    else, including donor interiors and untouched base parts, is restored
+    bit-for-bit from the assembly.
+    """
+    seam = _modern_border_mask(donor_parts)
+    orig = np.asarray(assembled.convert("RGBA")).copy()
+    edit = np.asarray(polished_classic_modern.convert("RGBA"))
+    out = orig.copy()
+    out[seam] = edit[seam]
+    return Image.fromarray(out, "RGBA")
