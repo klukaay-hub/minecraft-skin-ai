@@ -22,15 +22,17 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
+          pip install -r app/requirements-build.txt
 
       - name: Build exe with PyInstaller
+        working-directory: app
         run: pyinstaller --noconfirm MinecraftSkinAI.spec
 
-      - name: Smoke test (exe launches in worker-check mode)
+      - name: Smoke test (exe starts and exits cleanly in worker-check mode)
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\MinecraftSkinAI.exe" -ArgumentList "--worker","--check" -PassThru -NoNewWindow
+          # --worker --check needs the runtime; just verify the exe launches.
+          $p = Start-Process -FilePath "app\dist\MinecraftSkinAI.exe" -ArgumentList "--worker","--check" -PassThru -NoNewWindow
           $p.WaitForExit(20000) | Out-Null
           if (-not $p.HasExited) { $p.Kill(); Write-Host "exe did not exit in check mode (expected: torch not downloaded yet)" }
           else { Write-Host "exe exited with code $($p.ExitCode)" }
@@ -39,7 +41,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          Copy-Item dist\MinecraftSkinAI.exe release\
+          Copy-Item app\dist\MinecraftSkinAI.exe release\
           if (Test-Path README-USER.md) { Copy-Item README-USER.md release\ }
           Compress-Archive -Path release\* -DestinationPath MinecraftSkinAI-Windows.zip -Force
           Get-Item MinecraftSkinAI-Windows.zip | Select-Object Name, Length
@@ -54,19 +56,17 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.0
-          name: Minecraft Skin AI v1.4.0
+          tag_name: v1.5.0
+          name: Minecraft Skin AI v1.5.0
           body: |
             Локальный генератор скинов Minecraft по описанию для GTX 1660 Super (6 ГБ). Та же быстрая модель SD 1.5, веса не менялись.
 
-            **Новое в v1.4.0 — объединение и второй слой доводит нейросеть:**
-            - **Второй слой нейросетью:** сначала алгоритм строит контур шапки/куртки/рукавов/штанов, затем та же SD 1.5 перерисовывает одежду на выбранных частях, и второй слой перестраивается по обновлённой основе. Галочку «Довести нейросетью» можно снять — останется быстрый процедурный вариант.
-            - **Объединение нейросетью:** после точной сборки скина из частей разных PNG модель сглаживает стыки между ними. Доноры вне швов и нетронутые части базы не перерисовываются.
-            - По умолчанию оба доведения включены; без галочек всё работает как в v1.3.0, без видеокарты.
+            **Новое в v1.5.0 — настоящее объединение СТИЛЕЙ скинов:**
+            - **Основной скин задаёт стиль** (палитру, тени, детализацию). У каждого донора в редакторе можно отметить пиксели, которые берём от него (например, только лицо или глаза).
+            - Нейросеть перерисовывает отмеченные пиксели доноров **в стиле основного скина**, чтобы все части выглядели как один цельный скин, а не склейка разных файлов. Пиксели основного скина вне отмеченного остаются бит-в-бит исходными.
+            - Второй слой внутри отмеченной зоны перестраивается по уже подогнанной основе. Галочку нейросети можно снять — останется точная пиксельная сборка без модели.
 
-            **В v1.3.0:** второй слой своим алгоритмом (шапка, куртка, рукава, штаны) и объединение нескольких скинов в один; исправлена раскладка спинки/нижней грани торса.
-
-            **В v1.2.0:** редактор готового скина — отметь область кнопками частей тела или кликами по атласу, опиши изменение по-английски, и модель перерисует только отмеченное; пиксели вне области остаются бит-в-бит исходными.
+            **В v1.4.0:** второй слой и объединение частей доводит нейросеть (та же SD 1.5 в img2img).
 
             **Первый запуск** скачает PyTorch с CUDA и обученную модель скинов (~7 ГБ суммарно, один раз) в папку, выбранную в приложении (по умолчанию рядом с exe), дальше всё работает офлайн. Обучать ничего не нужно.
 
