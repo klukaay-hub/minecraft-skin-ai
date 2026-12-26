@@ -33,6 +33,18 @@ PYEMBED_EXE = "python.exe"
 
 # (PyPI name, version) — era-matched to torch 2.0.1 / diffusers 0.21.4
 SMALL_DEPS = [
+    # v1.5.4: numpy/Pillow previously lived ONLY inside the exe. Since
+    # v1.5.3 the worker runs under portable CPython, so they must be
+    # downloaded too ("No module named numpy" otherwise). Also the
+    # remaining non-extra closure found by wheel-metadata audit:
+    # importlib-metadata (+zipp) for diffusers, click/joblib for
+    # sacremoses. Versions era-matched, cp310-win wheels verified.
+    ("numpy", "1.26.4"),
+    ("Pillow", "10.4.0"),
+    ("importlib-metadata", "4.13.0"),
+    ("zipp", "3.15.0"),
+    ("click", "8.1.7"),
+    ("joblib", "1.3.2"),
     ("sympy", "1.12"),
     ("mpmath", "1.3.0"),
     ("networkx", "3.1"),
@@ -99,6 +111,8 @@ def runtime_ready(root: Path) -> bool:
         and (p / "torch" / "__init__.py").is_file()
         and (p / "diffusers").is_dir()
         and (p / "transformers").is_dir()
+        and (p / "numpy").is_dir()
+        and (p / "PIL").is_dir()
         and portable_python_exe(root).is_file()
     )
 

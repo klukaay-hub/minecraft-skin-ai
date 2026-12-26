@@ -109,6 +109,15 @@ def worker_main(argv):
 
         _log("STAGE", "runtime", "Библиотеки ИИ загружены (PyTorch %s)" % torch.__version__)
         if args.check:
+            # v1.5.4: the startup check must import the FULL generation
+            # stack, not just torch. Missing numpy/Pillow/diffusers
+            # used to slip through and explode later at generation
+            # time ("Ошибка генерации: No module named numpy").
+            import numpy as _np_check
+            from PIL import Image as _PIL_check
+            from diffusers import (StableDiffusionImg2ImgPipeline,
+                                   StableDiffusionPipeline)
+            _log("CHECK_STACK", "numpy %s Pillow OK diffusers OK" % _np_check.__version__)
             _log("DONE")
             return 0
 

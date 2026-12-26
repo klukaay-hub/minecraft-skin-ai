@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -621,6 +621,16 @@ class SkinApp(tk.Tk):
                 ensure_runtime(root, lambda frac, msg: self.q.put(("download", (frac, msg))))
             except Exception as exc:  # noqa: BLE001
                 self.q.put(("fatal", "Не удалось скачать библиотеки ИИ: %s" % exc))
+                return
+        else:
+            # v1.5.4: upgraders may already have torch/model but lack
+            # newly added deps (numpy/Pillow/...). ensure_runtime()
+            # skips everything already extracted and downloads only
+            # the missing wheels, then re-verifies completeness.
+            try:
+                ensure_runtime(root, lambda frac, msg: self.q.put(("download", (frac, msg))))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("fatal", "Не удалось докачать библиотеки ИИ: %s" % exc))
                 return
 
         if not model_ready(root):
