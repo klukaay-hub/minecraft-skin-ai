@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -642,22 +642,51 @@ class SkinApp(tk.Tk):
                 return
 
         self.q.put(("status", "Проверяю видеокарту…"))
-        try:
-            proc = open_worker(pylibs, ["--check"])
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.strip()
-                if line.startswith("CHECK_CUDA"):
-                    cuda_ok = line.split()[-1] == "True"
-                    self.q.put(("cuda", cuda_ok))
-                elif line.startswith("CHECK_DEVICE"):
-                    self.q.put(("device", line.split(" ", 1)[1] if " " in line else ""))
-                elif line.startswith("ERROR"):
-                    self.q.put(("fatal", "Ошибка проверки: %s" % line[5:].strip()))
+        # v1.5.5: if the worker check fails (missing/corrupt library
+        # file), do NOT just show the error — wipe the runtime marker,
+        # let ensure_runtime() re-download+re-extract whatever is
+        # incomplete (it verifies every top-level package on disk),
+        # then check once more. Only a second failure is fatal, and
+        # its message includes the worker's own diagnostic lines.
+        check_err = None
+        for attempt in (1, 2):
+            check_err = None
+            diag = []
+            try:
+                proc = open_worker(pylibs, ["--check"])
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if line.startswith("CHECK_CUDA"):
+                        cuda_ok = line.split()[-1] == "True"
+                        self.q.put(("cuda", cuda_ok))
+                    elif line.startswith("CHECK_DEVICE"):
+                        self.q.put(("device", line.split(" ", 1)[1] if " " in line else ""))
+                    elif line.startswith("ERROR"):
+                        check_err = line[5:].strip()
+                    elif line.startswith("STAGE runtime"):
+                        diag.append(line)
+                proc.wait(timeout=30)
+            except Exception as exc:  # noqa: BLE001
+                check_err = str(exc)
+            if not check_err:
+                break
+            if attempt == 1:
+                self.q.put(("status", "Проверка нашла битую библиотеку (%s). Восстанавливаю автоматически…" % check_err[:80]))
+                try:
+                    ok_marker = pylibs / ".ok"
+                    if ok_marker.exists():
+                        ok_marker.unlink()
+                except OSError:
+                    pass
+                try:
+                    ensure_runtime(root, lambda frac, msg: self.q.put(("download", (frac, msg))))
+                except Exception as exc:  # noqa: BLE001
+                    self.q.put(("fatal", "Не удалось восстановить библиотеки ИИ: %s" % exc))
                     return
-            proc.wait(timeout=30)
-        except Exception as exc:  # noqa: BLE001
-            self.q.put(("fatal", "Ошибка проверки: %s" % exc))
+                self.q.put(("status", "Проверяю видеокарту ещё раз…"))
+        if check_err:
+            self.q.put(("fatal", "Ошибка проверки: %s" % check_err))
             return
         self.q.put(("status", "Готово! Опиши скин слева и нажми «Сгенерировать»."))
 

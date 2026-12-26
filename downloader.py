@@ -271,6 +271,83 @@ def _extract_wheel(zip_path: Path, target: Path, progress_cb=None):
                 progress_cb(done / total_size)
 
 
+def _wipe_path(p: Path):
+    """Remove a file/dir tree. Used before re-extracting a wheel so a
+    half-extracted package from an interrupted run cannot poison the
+    repaired install (mixed old/new files -> bizarre import errors)."""
+    import shutil
+
+    try:
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.exists() or p.is_symlink():
+            p.unlink()
+    except OSError:
+        pass
+
+
+# Top-level import name(s) each SMALL_DEPS dist provides. Used to
+# detect half-extracted installs: a package dir existing is NOT proof
+# its files are complete (interrupted extraction leaves the dir but
+# drops files like PIL/_imaging*.pyd or numpy/core/_multiarray_umath).
+_TOPLEVELS = {
+    "sympy": ["sympy"], "mpmath": ["mpmath"], "networkx": ["networkx"],
+    "jinja2": ["jinja2"], "MarkupSafe": ["markupsafe"],
+    "fsspec": ["fsspec"], "filelock": ["filelock"],
+    "typing_extensions": ["typing_extensions"],
+    "diffusers": ["diffusers"], "transformers": ["transformers"],
+    "accelerate": ["accelerate"], "safetensors": ["safetensors"],
+    "huggingface-hub": ["huggingface_hub"], "tokenizers": ["tokenizers"],
+    "regex": ["regex"], "sacremoses": ["sacremoses"], "tqdm": ["tqdm"],
+    "colorama": ["colorama"], "PyYAML": ["yaml"], "packaging": ["packaging"],
+    "psutil": ["psutil"], "requests": ["requests"], "urllib3": ["urllib3"],
+    "certifi": ["certifi"], "charset-normalizer": ["charset_normalizer"],
+    "idna": ["idna"], "numpy": ["numpy"], "Pillow": ["PIL"],
+    "importlib-metadata": ["importlib_metadata"], "zipp": ["zipp"],
+    "click": ["click"], "joblib": ["joblib"],
+}
+
+
+def _dep_installed(pylibs: Path, name: str) -> bool:
+    """True only if EVERY top-level of the dist is present on disk."""
+    for top in _TOPLEVELS.get(name, [name.replace("-", "_")]):
+        cand = pylibs / top
+        # Single-file modules (typing_extensions.py, regex.py-ish,
+        # certifi as package, ...) and extension modules live as files.
+        if cand.is_file() or (pylibs / (top + ".py")).is_file() \
+                or (pylibs / (top + ".pyd")).is_file():
+            continue
+        if cand.is_dir():
+            # A dir with no .py/.pyd anywhere is a hollow shell left by
+            # an interrupted extraction.
+            if not list(cand.glob("*.py")) and not list(cand.rglob("*.pyd")) \
+                    and not list(cand.rglob("*.dll")):
+                return False
+            continue
+        return False
+    return True
+
+
+def _repair_wheel(name: str, version: str, pylibs: Path, cache: Path, cb=None):
+    """(Re)download and cleanly re-extract one dist, wiping any partial
+    extraction first. This is the self-heal path for corrupt installs."""
+    for top in _TOPLEVELS.get(name, [name.replace("-", "_")]):
+        _wipe_path(pylibs / top)
+    norm = name.replace("-", "_")
+    for di in pylibs.glob(norm + "-*.dist-info"):
+        _wipe_path(di)
+    wheel_url = resolve_pypi_wheel(name, version)
+    wheel_path = cache / wheel_url.rsplit("/", 1)[-1]
+    download_file(wheel_url, wheel_path)
+    _extract_wheel(wheel_path, pylibs)
+    try:
+        wheel_path.unlink()
+    except OSError:
+        pass
+    if cb:
+        cb("Библиотека %s восстановлена" % name)
+
+
 def ensure_runtime(root: Path, cb):
     """cb(frac 0..0.62, message). Downloads+extracts PyTorch and deps."""
     root = Path(root)
@@ -302,26 +379,17 @@ def ensure_runtime(root: Path, cb):
     for idx, (name, version) in enumerate(SMALL_DEPS):
         base = 0.54 + 0.07 * idx / max(n, 1)
         cb(base, "Библиотеки ИИ: %s %s (%d/%d)" % (name, version, idx + 1, n))
-        # Skip deps already extracted by a previous (interrupted) run:
-        # re-extracting is wasteful and re-downloading is pointless.
-        pkg_dir = pylibs / name.replace("-", "_")
-        dist_info = list(pylibs.glob(name.replace("-", "_") + "-*.dist-info"))
-        if pkg_dir.is_dir() or dist_info:
+        # v1.5.5: a package DIR existing is not proof of completeness —
+        # interrupted extraction leaves hollow dirs whose missing .py/
+        # .pyd files explode later at generation time. Only skip when
+        # every top-level of the dist is really on disk; otherwise wipe
+        # and cleanly re-extract (self-heal for corrupt installs).
+        if _dep_installed(pylibs, name):
             continue
-        wheel_url = resolve_pypi_wheel(name, version)
-        wheel_name = wheel_url.rsplit("/", 1)[-1]
-        wheel_path = cache / wheel_name
-        download_file(wheel_url, wheel_path)
-        _extract_wheel(wheel_path, pylibs)
-        try:
-            wheel_path.unlink()
-        except OSError:
-            pass
+        _repair_wheel(name, version, pylibs, cache)
 
     # Verify before marking ready: never write .ok for a half-done job.
-    missing = [n for n, _v in SMALL_DEPS
-               if not (pylibs / n.replace("-", "_")).is_dir()
-               and not list(pylibs.glob(n.replace("-", "_") + "-*.dist-info"))]
+    missing = [n for n, _v in SMALL_DEPS if not _dep_installed(pylibs, n)]
     if not (pylibs / "torch" / "__init__.py").is_file():
         missing.insert(0, "torch")
     if missing:

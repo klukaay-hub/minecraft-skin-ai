@@ -114,9 +114,16 @@ def worker_main(argv):
             # used to slip through and explode later at generation
             # time ("Ошибка генерации: No module named numpy").
             import numpy as _np_check
+            import numpy.core._multiarray_umath as _np_core  # noqa: F401
             from PIL import Image as _PIL_check
+            from PIL import _imaging as _PIL_core  # noqa: F401
             from diffusers import (StableDiffusionImg2ImgPipeline,
                                    StableDiffusionPipeline)
+            import diffusers.schedulers.scheduling_ddim as _sched  # noqa: F401
+            import transformers.models.clip.modeling_clip as _clip  # noqa: F401
+            import tokenizers as _tok  # noqa: F401
+            import huggingface_hub as _hub  # noqa: F401
+            import safetensors.torch as _st  # noqa: F401
             _log("CHECK_STACK", "numpy %s Pillow OK diffusers OK" % _np_check.__version__)
             _log("DONE")
             return 0
