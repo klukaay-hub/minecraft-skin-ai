@@ -63,10 +63,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.5.6
-          name: Minecraft Skin AI v1.5.6
+          tag_name: v1.5.7
+          name: Minecraft Skin AI v1.5.7
           body: |
             Локальный генератор скинов Minecraft по описанию для GTX 1660 Super (6 ГБ). Та же быстрая модель SD 1.5, веса не менялись.
+
+            **Исправления v1.5.7:** исправлена ошибка «charmap codec can't encode character» при генерации. На Windows с английской локалью портативный Python получал pipe в кодировке cp437, и первая же строка лога с символом «×» («768×768») роняла генерацию. Теперь воркер принудительно работает в UTF-8 (reconfigure + PYTHONIOENCODING=utf-8:replace со стороны приложения), а сбой записи в лог больше не может прервать генерацию.
 
             **Исправления v1.5.6:** исправлена ошибка «No module named skinlib» при генерации. Воркер запускается портативным Python из временной папки exe, а embeddable Python не добавляет папку скрипта в пути импорта — skinlib.py лежал рядом, но не находился. Теперь папка скрипта всегда добавляется в sys.path воркера и в PYTHONPATH при запуске, а skinlib дополнительно проверяется при стартовой проверке приложения.
 
