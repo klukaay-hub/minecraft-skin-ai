@@ -19,15 +19,44 @@ import traceback
 
 
 def _fix_stdout():
+    # v1.5.7 CRITICAL: on Windows the portable Python inherits the
+    # console/pipe encoding from the OS locale. With an English-locale
+    # Windows that is cp437 ("charmap"), which CANNOT encode e.g. the
+    # multiplication sign in "768×768…" — print() then raised
+    # UnicodeEncodeError mid-generation and the whole run died with
+    # "Ошибка генерации: charmap' codec can't encode character...".
+    # Force UTF-8 with errors="replace": the GUI reads the pipe as
+    # UTF-8 (see open_worker), and even if some char still fails it is
+    # replaced instead of crashing generation. A log line must NEVER
+    # be able to kill a generation.
+    try:
+        if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     try:
         if sys.stdout is None:
-            sys.stdout = os.fdopen(1, "w", buffering=1, closefd=False)
+            sys.stdout = os.fdopen(1, "w", buffering=1, closefd=False,
+                                   encoding="utf-8", errors="replace")
     except Exception:
         pass
 
 
 def _log(*args):
-    print(*args, flush=True)
+    try:
+        print(*args, flush=True)
+    except Exception:
+        # Last-resort guard: never let a logging failure kill the run.
+        try:
+            print(*[str(a).encode("ascii", "replace").decode("ascii")
+                    for a in args], flush=True)
+        except Exception:
+            pass
 
 
 def worker_main(argv):

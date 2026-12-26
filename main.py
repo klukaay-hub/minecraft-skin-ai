@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.6"
+APP_VERSION = "1.5.7"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -165,6 +165,12 @@ def _bundled(name: str):
 def open_worker(pylibs: Path, args: list):
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    # v1.5.7: force the worker's stdio to UTF-8 regardless of the
+    # Windows locale. Without this, an English-locale Windows gives
+    # the portable Python a cp437 ("charmap") pipe and the first log
+    # line containing "×" (e.g. "768×768") crashed generation with
+    # UnicodeEncodeError. The GUI reads this pipe as UTF-8 below.
+    env["PYTHONIOENCODING"] = "utf-8:replace"
     pylibs = Path(pylibs)
     # v1.5.6: also put the folder holding genworker.py+skinlib.py
     # (PyInstaller _MEIPASS when frozen, app folder in dev) on
