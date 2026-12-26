@@ -12,6 +12,16 @@ for mod in ("skinlib.py", "genworker.py", "downloader.py", "minecraft_api.py"):
     p = os.path.join(APP_DIR, mod)
     if os.path.exists(p):
         datas.append((p, "."))
+# v1.5.3: bundle the portable CPython next to the exe (when CI fetched
+# it) so the worker runs under a real interpreter with full stdlib.
+# The downloader also fetches it into <data>/runtime/python-embed, so
+# this is a bonus, not a requirement.
+_embed = os.path.join(APP_DIR, "python-embed")
+if os.path.isdir(_embed):
+    for _f in os.listdir(_embed):
+        _p = os.path.join(_embed, _f)
+        if os.path.isfile(_p):
+            datas.append((_p, "python-embed"))
 
 a = Analysis(
     [MAIN_PY],

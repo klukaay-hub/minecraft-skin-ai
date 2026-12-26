@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -187,9 +187,22 @@ def open_worker(pylibs: Path, args: list):
             continue
         cleaned.append(a)
     args = ["--pylibs", str(pylibs)] + cleaned
+    # v1.5.3: run the worker with the REAL portable CPython 3.10 that
+    # ships inside the release zip (python-embed/python.exe), NOT with
+    # this PyInstaller exe. The frozen exe only bundles the stdlib
+    # modules its own build-time analysis saw; the downloaded runtime
+    # (torch/diffusers/transformers) needs many more (pickletools,
+    # etc.), so worker runs inside the frozen exe die one module at a
+    # time with "No module named ...". The embeddable interpreter has
+    # the full stdlib and runs genworker.py directly from _MEIPASS.
+    # Unfrozen (dev) runs keep using this interpreter + script path.
     script = _bundled("genworker.py")
     if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--worker"] + args
+        pyexe = Path(sys.executable).resolve().parent / "python-embed" / "python.exe"
+        if pyexe.is_file():
+            cmd = [str(pyexe), script] + args
+        else:
+            cmd = [sys.executable, "--worker"] + args
     else:
         cmd = [sys.executable, script] + args
     kwargs = dict(
@@ -581,12 +594,26 @@ class SkinApp(tk.Tk):
 
     # ------------------------------------------------------------- startup
     def _startup_checks(self):
-        from downloader import ensure_model, ensure_runtime, model_ready, pylibs_dir, runtime_ready
+        from downloader import (ensure_model, ensure_portable_python,
+                                ensure_runtime, model_ready,
+                                portable_python_exe, pylibs_dir,
+                                runtime_ready)
 
         root = self.data_root
         print("[startup] exe_dir=%s data_root=%s config=%s temp_root=%s"
               % (self.root_path, root, _config_path(), _is_temp_root()), file=sys.stderr)
         pylibs = pylibs_dir(root)
+
+        # v1.5.3: portable CPython for the worker. ~30 MB, once; runs
+        # even when torch/model are already downloaded (upgraders).
+        try:
+            if not portable_python_exe(root).is_file():
+                self.q.put(("status", "Ставлю портативный Python для воркера генерации (~30 МБ, один раз)…"))
+                ensure_portable_python(
+                    root, lambda msg: self.q.put(("status", msg)))
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("fatal", "Не удалось поставить портативный Python: %s" % exc))
+            return
 
         if not runtime_ready(root):
             self.q.put(("status", "Первый запуск: скачиваю PyTorch с CUDA и библиотеки ИИ (~2.8 ГБ). Это один раз…"))
@@ -1926,4 +1953,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

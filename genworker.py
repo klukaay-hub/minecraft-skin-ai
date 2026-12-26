@@ -58,6 +58,31 @@ def worker_main(argv):
     parser.add_argument("--finish-shade", type=float, default=0.82)
     args = parser.parse_args(argv)
 
+    # v1.5.3: a frozen-exe worker run means the portable Python was not
+    # found next to the exe (old zip layout). Re-exec under the
+    # downloaded portable Python when available instead of dying on
+    # the first stdlib module the frozen build lacks (pickletools &c.).
+    if getattr(sys, "frozen", False) and not os.environ.get("SKINAI_REEXEC"):
+        import pathlib
+
+        cands = []
+        try:
+            exe_dir = pathlib.Path(sys.executable).resolve().parent
+            cands.append(exe_dir / "python-embed" / "python.exe")
+            if args.pylibs:
+                rt = pathlib.Path(args.pylibs).resolve().parent.parent
+                cands.append(rt / "python-embed" / "python.exe")
+        except Exception:
+            pass
+        for cand in cands:
+            try:
+                if cand.is_file():
+                    _log("STAGE", "runtime", "Перезапускаюсь под портативным Python: %s" % cand)
+                    os.environ["SKINAI_REEXEC"] = "1"
+                    os.execv(str(cand), [str(cand), os.path.abspath(__file__)] + list(argv))
+            except Exception:
+                pass
+
     try:
         # Make the downloaded runtime importable. This must work inside
         # the PyInstaller-frozen exe too (PYTHONPATH is ignored there),

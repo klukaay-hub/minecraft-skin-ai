@@ -22,6 +22,15 @@ TORCH_URL = (
     "torch-2.0.1%2Bcu118-cp310-cp310-win_amd64.whl"
 )
 
+# v1.5.3: portable CPython 3.10 (embeddable zip from python.org). The
+# generation worker runs under this real interpreter instead of inside
+# the PyInstaller-frozen exe, whose bundled stdlib lacks modules the
+# downloaded torch/diffusers stack needs (pickletools etc.).
+PYEMBED_URL = (
+    "https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip"
+)
+PYEMBED_EXE = "python.exe"
+
 # (PyPI name, version) — era-matched to torch 2.0.1 / diffusers 0.21.4
 SMALL_DEPS = [
     ("sympy", "1.12"),
@@ -90,12 +99,54 @@ def runtime_ready(root: Path) -> bool:
         and (p / "torch" / "__init__.py").is_file()
         and (p / "diffusers").is_dir()
         and (p / "transformers").is_dir()
+        and portable_python_exe(root).is_file()
     )
 
 
 def model_ready(root: Path) -> bool:
     m = model_dir(root)
     return all((m / f).is_file() and (m / f).stat().st_size > 0 for f in MODEL_FILES)
+
+
+def portable_python_exe(root: Path) -> Path:
+    """Portable CPython 3.10 used to run the generation worker."""
+    return Path(root) / "runtime" / "python-embed" / PYEMBED_EXE
+
+
+def ensure_portable_python(root: Path, cb=None):
+    """Download+unpack the embeddable CPython into <root>/runtime/
+    python-embed (~30 MB, once). No-op when already installed, so
+    upgrading users keep their existing downloaded runtime/model."""
+    dest_dir = portable_python_exe(root).parent
+    exe = dest_dir / PYEMBED_EXE
+    if exe.is_file() and (dest_dir / "python310.dll").is_file():
+        if cb:
+            cb("Портативный Python уже установлен")
+        return exe
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    cache = Path(root) / "runtime" / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    zip_path = cache / "python-3.10.11-embed-amd64.zip"
+    if cb:
+        cb("Скачиваю портативный Python (нужен воркеру генерации)…")
+    download_file(PYEMBED_URL, zip_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(dest_dir)
+    try:
+        zip_path.unlink()
+    except OSError:
+        pass
+    # Embeddable distros keep site-packages behind a disabled _pth file.
+    pth = dest_dir / "python310._pth"
+    if pth.is_file():
+        txt = pth.read_text(encoding="utf-8", errors="ignore")
+        if "python310.zip" not in txt:
+            pth.write_text("python310.zip\n.\n\nimport site\n", encoding="utf-8")
+    if not exe.is_file():
+        raise RuntimeError("Портативный Python не распаковался (нет python.exe)")
+    if cb:
+        cb("Портативный Python готов")
+    return exe
 
 
 def _head_length(url):
