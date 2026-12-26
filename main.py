@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -165,7 +165,28 @@ def _bundled(name: str):
 def open_worker(pylibs: Path, args: list):
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    pylibs = Path(pylibs)
     env["PYTHONPATH"] = str(pylibs) + os.pathsep + env.get("PYTHONPATH", "")
+    # CRITICAL: a PyInstaller-frozen worker ignores PYTHONPATH (and
+    # PYTHONHOME), so the downloaded runtime must be passed explicitly
+    # via --pylibs; genworker inserts it into sys.path before importing
+    # torch. Without this the startup check dies with
+    # "No module named 'torch'" even though everything downloaded fine.
+    # Strip any caller-supplied --pylibs (and its value), then prepend ours.
+    cleaned = []
+    skip_next = False
+    for a in args:
+        a = str(a)
+        if skip_next:
+            skip_next = False
+            continue
+        if a == "--pylibs":
+            skip_next = True
+            continue
+        if a.startswith("--pylibs="):
+            continue
+        cleaned.append(a)
+    args = ["--pylibs", str(pylibs)] + cleaned
     script = _bundled("genworker.py")
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "--worker"] + args

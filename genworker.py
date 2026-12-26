@@ -59,8 +59,15 @@ def worker_main(argv):
     args = parser.parse_args(argv)
 
     try:
-        if args.pylibs and os.path.isdir(args.pylibs):
-            sys.path.insert(0, args.pylibs)
+        # Make the downloaded runtime importable. This must work inside
+        # the PyInstaller-frozen exe too (PYTHONPATH is ignored there),
+        # so insert --pylibs explicitly and never silently continue
+        # without it when torch import fails.
+        if args.pylibs:
+            pylibs_abs = os.path.abspath(args.pylibs)
+            if os.path.isdir(pylibs_abs) and pylibs_abs not in sys.path:
+                sys.path.insert(0, pylibs_abs)
+            _log("STAGE", "runtime", "Папка библиотек: %s (есть: %s)" % (pylibs_abs, os.path.isdir(pylibs_abs)))
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

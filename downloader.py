@@ -81,8 +81,16 @@ def model_dir(root: Path) -> Path:
 
 
 def runtime_ready(root: Path) -> bool:
+    """True only if a previous run COMPLETED extraction. The .ok marker
+    is written last; a torch/ dir alone may be a half-extracted wheel
+    from an interrupted run and must trigger a repair download."""
     p = pylibs_dir(root)
-    return (p / "torch").is_dir() and (p / ".ok").exists() and (p / "diffusers").is_dir()
+    return (
+        (p / ".ok").exists()
+        and (p / "torch" / "__init__.py").is_file()
+        and (p / "diffusers").is_dir()
+        and (p / "transformers").is_dir()
+    )
 
 
 def model_ready(root: Path) -> bool:
@@ -245,6 +253,16 @@ def ensure_runtime(root: Path, cb):
         except OSError:
             pass
 
+    # Verify before marking ready: never write .ok for a half-done job.
+    missing = [n for n, _v in SMALL_DEPS
+               if not (pylibs / n.replace("-", "_")).is_dir()
+               and not list(pylibs.glob(n.replace("-", "_") + "-*.dist-info"))]
+    if not (pylibs / "torch" / "__init__.py").is_file():
+        missing.insert(0, "torch")
+    if missing:
+        raise RuntimeError(
+            "Библиотеки скачались не полностью (не хватает: %s). "
+            "Запусти приложение ещё раз — недостающее докачается." % ", ".join(missing[:6]))
     (pylibs / ".ok").write_text("ok", encoding="utf-8")
     cb(0.62, "Библиотеки ИИ готовы")
 
