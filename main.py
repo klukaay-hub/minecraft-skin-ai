@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -166,7 +166,17 @@ def open_worker(pylibs: Path, args: list):
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     pylibs = Path(pylibs)
-    env["PYTHONPATH"] = str(pylibs) + os.pathsep + env.get("PYTHONPATH", "")
+    # v1.5.6: also put the folder holding genworker.py+skinlib.py
+    # (PyInstaller _MEIPASS when frozen, app folder in dev) on
+    # PYTHONPATH. The embeddable portable Python runs isolated and
+    # does NOT add the script folder itself, which caused
+    # "No module named 'skinlib'" at generation time.
+    _script = _bundled("genworker.py")
+    _script_dir = str(Path(_script).resolve().parent)
+    _pp_parts = [str(pylibs), _script_dir]
+    if env.get("PYTHONPATH"):
+        _pp_parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(_pp_parts)
     # CRITICAL: a PyInstaller-frozen worker ignores PYTHONPATH (and
     # PYTHONHOME), so the downloaded runtime must be passed explicitly
     # via --pylibs; genworker inserts it into sys.path before importing
@@ -196,7 +206,7 @@ def open_worker(pylibs: Path, args: list):
     # time with "No module named ...". The embeddable interpreter has
     # the full stdlib and runs genworker.py directly from _MEIPASS.
     # Unfrozen (dev) runs keep using this interpreter + script path.
-    script = _bundled("genworker.py")
+    script = _script
     if getattr(sys, "frozen", False):
         pyexe = Path(sys.executable).resolve().parent / "python-embed" / "python.exe"
         if pyexe.is_file():

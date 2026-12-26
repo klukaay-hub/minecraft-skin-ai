@@ -84,6 +84,19 @@ def worker_main(argv):
                 pass
 
     try:
+        # v1.5.6 CRITICAL: skinlib.py sits NEXT to genworker.py (bundled
+        # in the same PyInstaller _MEIPASS folder / app folder). A normal
+        # interpreter adds the script's folder to sys.path, but the
+        # embeddable portable Python does NOT (isolated mode) — so
+        # "from skinlib import ..." died at generation time with
+        # "No module named 'skinlib'" even though the file was right
+        # next to this script. Always add this script's own folder.
+        try:
+            _script_dir = os.path.dirname(os.path.abspath(__file__))
+            if _script_dir and _script_dir not in sys.path:
+                sys.path.insert(0, _script_dir)
+        except Exception:
+            pass
         # Make the downloaded runtime importable. This must work inside
         # the PyInstaller-frozen exe too (PYTHONPATH is ignored there),
         # so insert --pylibs explicitly and never silently continue
@@ -124,7 +137,14 @@ def worker_main(argv):
             import tokenizers as _tok  # noqa: F401
             import huggingface_hub as _hub  # noqa: F401
             import safetensors.torch as _st  # noqa: F401
-            _log("CHECK_STACK", "numpy %s Pillow OK diffusers OK" % _np_check.__version__)
+            # v1.5.6: skinlib is our own module imported lazily at
+            # generation time — check it HERE so a broken bundle is
+            # caught at startup, not mid-generation.
+            from skinlib import (assemble_neural_merge,  # noqa: F401
+                                  assemble_neural_overlay,
+                                  assemble_neural_style_merge, composite_edit,
+                                  generated_to_skin, skin_to_atlas768)
+            _log("CHECK_STACK", "numpy %s Pillow OK diffusers OK skinlib OK" % _np_check.__version__)
             _log("DONE")
             return 0
 
