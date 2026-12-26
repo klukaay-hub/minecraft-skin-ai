@@ -24,6 +24,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
 
+      - name: Fetch portable CPython 3.10 (worker interpreter)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip" -OutFile "pyembed.zip"
+          Expand-Archive -Path "pyembed.zip" -DestinationPath "python-embed" -Force
+          Get-ChildItem python-embed | Select-Object -First 5 Name, Length
+
       - name: Build exe with PyInstaller
         run: pyinstaller --noconfirm MinecraftSkinAI.spec
 
@@ -41,6 +48,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist\MinecraftSkinAI.exe release\
+          Copy-Item python-embed release\python-embed -Recurse
           if (Test-Path README-USER.md) { Copy-Item README-USER.md release\ }
           Compress-Archive -Path release\* -DestinationPath MinecraftSkinAI-Windows.zip -Force
           Get-Item MinecraftSkinAI-Windows.zip | Select-Object Name, Length
@@ -55,10 +63,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.5.2
-          name: Minecraft Skin AI v1.5.2
+          tag_name: v1.5.3
+          name: Minecraft Skin AI v1.5.3
           body: |
             Локальный генератор скинов Minecraft по описанию для GTX 1660 Super (6 ГБ). Та же быстрая модель SD 1.5, веса не менялись.
+
+            **Исправления v1.5.3:** воркер генерации теперь запускается отдельным портативным Python 3.10 из комплекта, а не внутри exe. В exe не хватало модулей стандартной библиотеки для скачанных библиотек — ошибки шли цепочкой («No module named 'torch'», затем «pickletools»...). Теперь у воркера полноценный интерпретатор, цепочка ошибок устранена. Уже скачанные на диске D: PyTorch и модель переиспользуются, докачивается только портативный Python (~30 МБ).
 
             **Исправления v1.5.2:** воркер теперь всегда получает путь к скачанным библиотекам явно — внутри exe PYTHONPATH игнорируется, из-за этого после скачивания было «No module named 'torch'». Проверка готовности также требует полный набор файлов, недокачанное автоматически докачивается.
 
