@@ -33,13 +33,13 @@ SMALL_DEPS = [
     ("filelock", "3.12.2"),
     ("typing_extensions", "4.8.0"),
     ("diffusers", "0.21.4"),
-    ("transformers", "4.32.2"),
+    ("transformers", "4.32.1"),
     ("accelerate", "0.21.0"),
     ("safetensors", "0.3.3"),
     ("huggingface-hub", "0.16.4"),
     ("tokenizers", "0.13.3"),
     ("regex", "2023.8.8"),
-    ("sacremoses", "0.0.53"),
+    ("sacremoses", "0.1.1"),
     ("tqdm", "4.66.1"),
     ("colorama", "0.4.6"),
     ("PyYAML", "6.0.1"),
@@ -113,12 +113,28 @@ def download_file(url, dest: Path, cb=None):
 
     tmp = Path(str(dest) + ".part")
     start = tmp.stat().st_size if tmp.exists() else 0
+    if total and start >= total:
+        # .part already holds the whole file (previous run died right
+        # before the rename) — just promote it.
+        os.replace(tmp, dest)
+        if cb:
+            cb(total, total)
+        return True
     headers = dict(UA)
     if start > 0 and total:
         headers["Range"] = "bytes=%d-" % start
     req = urllib.request.Request(url, headers=headers)
     downloaded = start
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and total and start >= total:
+            os.replace(tmp, dest)
+            if cb:
+                cb(total, total)
+            return True
+        raise
+    with resp:
         if start > 0 and resp.status != 206:
             start = 0
             downloaded = 0
@@ -132,6 +148,8 @@ def download_file(url, dest: Path, cb=None):
                 downloaded += len(chunk)
                 if cb:
                     cb(downloaded, total)
+    if total and tmp.stat().st_size != total:
+        raise IOError("Неполная загрузка %s: %d из %d байт. Запусти ещё раз — докачается." % (dest.name, tmp.stat().st_size, total))
     os.replace(tmp, dest)
     return True
 
@@ -147,7 +165,11 @@ def resolve_pypi_wheel(name, version):
         fn = f.get("filename", "")
         if not fn.endswith(".whl"):
             continue
-        if "cp310" in fn and "win_amd64" in fn:
+        if "win_amd64" in fn and "cp310" in fn:
+            score = 5
+        elif "win_amd64" in fn and "abi3" in fn:
+            score = 4
+        elif "win_amd64" in fn:
             score = 3
         elif "cp310" in fn:
             score = 2
@@ -192,7 +214,9 @@ def ensure_runtime(root: Path, cb):
         else:
             cb(0.05, "Скачивание PyTorch + CUDA…")
 
-    if not (pylibs / "torch").is_dir():
+    if (pylibs / "torch").is_dir() and (pylibs / "torch" / "__init__.py").exists():
+        cb(0.53, "PyTorch уже установлен")
+    else:
         download_file(TORCH_URL, torch_whl, torch_progress)
         cb(0.52, "Распаковка PyTorch (это займёт минуту)…")
         _extract_wheel(torch_whl, pylibs)
@@ -200,18 +224,26 @@ def ensure_runtime(root: Path, cb):
             torch_whl.unlink()
         except OSError:
             pass
-    else:
-        cb(0.53, "PyTorch уже установлен")
 
     n = len(SMALL_DEPS)
     for idx, (name, version) in enumerate(SMALL_DEPS):
         base = 0.54 + 0.07 * idx / max(n, 1)
         cb(base, "Библиотеки ИИ: %s %s (%d/%d)" % (name, version, idx + 1, n))
+        # Skip deps already extracted by a previous (interrupted) run:
+        # re-extracting is wasteful and re-downloading is pointless.
+        pkg_dir = pylibs / name.replace("-", "_")
+        dist_info = list(pylibs.glob(name.replace("-", "_") + "-*.dist-info"))
+        if pkg_dir.is_dir() or dist_info:
+            continue
         wheel_url = resolve_pypi_wheel(name, version)
         wheel_name = wheel_url.rsplit("/", 1)[-1]
         wheel_path = cache / wheel_name
         download_file(wheel_url, wheel_path)
         _extract_wheel(wheel_path, pylibs)
+        try:
+            wheel_path.unlink()
+        except OSError:
+            pass
 
     (pylibs / ".ok").write_text("ok", encoding="utf-8")
     cb(0.62, "Библиотеки ИИ готовы")
@@ -244,7 +276,9 @@ def ensure_model(root: Path, cb):
                 cb(frac, "Скачивание обученной модели скинов: %s" % fname)
             return _p
 
+        had = dest.exists() and fsize and dest.stat().st_size == fsize
         download_file(HF_BASE + rel, dest, make_cb(rel))
         completed += fsize
-        cb(0.62 + 0.38 * min(completed / grand, 1.0), "Модель: %s — готово" % rel)
+        cb(0.62 + 0.38 * min(completed / grand, 1.0),
+           "Модель: %s — уже скачан" % rel if had else "Модель: %s — готово" % rel)
     cb(1.0, "Модель готова")

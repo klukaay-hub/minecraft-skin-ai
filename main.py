@@ -30,7 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 APP_NAME = "Minecraft Skin AI"
-APP_VERSION = "1.5"
+APP_VERSION = "1.5.1"
 
 PRESETS = [
     ("Рыцарь", "knight in shining armor with a red plume helmet"),
@@ -58,9 +58,50 @@ def app_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _looks_like_temp_dir(path) -> bool:
+    """True if exe runs from an archiver temp folder (WinRAR 'Rar$EX...',
+    7-Zip '7z...' temp) — such folders are recreated on every launch,
+    so downloads/config placed there effectively vanish."""
+    try:
+        # Split on both separators so Windows paths are detected even
+        # when this code runs under a different OS (tests/CI).
+        parts = [x.lower() for x in str(path).replace("\\", "/").split("/") if x]
+    except Exception:
+        return False
+    def _is_archiver_temp(x):
+        return x.startswith("rar$ex") or (x.startswith("7z") and len(x) >= 6 and x[2:].isalnum())
+    for part in parts:
+        if _is_archiver_temp(part):
+            return True
+    return False
+
+
+def _stable_app_dir() -> Path:
+    """Persistent per-user folder: %LOCALAPPDATA%\\MinecraftSkinAI on
+    Windows (~/Library/... not needed here), ~/.minecraft-skin-ai else.
+    Used when the exe itself runs from a temp folder (WinRAR/7-Zip
+    'run from archive') — the temp folder is recreated every launch,
+    so anything stored next to the exe would be lost."""
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME")
+    if base:
+        return Path(base) / "MinecraftSkinAI"
+    return Path.home() / ".minecraft-skin-ai"
+
+
+def _is_temp_root() -> bool:
+    return _looks_like_temp_dir(app_root())
+
+
 def _config_path() -> Path:
-    # Settings live next to the exe; the heavy downloads (runtime/model)
-    # can be redirected to another disk/folder via data_dir in this file.
+    # Settings: next to the exe normally; in the stable app dir when the
+    # exe runs from a temp folder (otherwise the config vanishes).
+    if _is_temp_root():
+        d = _stable_app_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return d / "skinai_config.json"
     return app_root() / "skinai_config.json"
 
 
@@ -74,20 +115,36 @@ def load_data_root() -> Path:
         cfg = json.loads(_config_path().read_text(encoding="utf-8"))
         d = cfg.get("data_dir") or cfg.get("install_dir")
         if d:
-            return Path(str(d))
-    except Exception:
-        pass
+            cand = Path(str(d)).expanduser()
+            if cand.is_absolute():
+                return cand
+    except Exception as exc:
+        print("[config] не удалось прочитать %s: %s" % (_config_path(), exc), file=sys.stderr)
+    if _is_temp_root():
+        # Running from a WinRAR/7-Zip temp folder: downloads must go to
+        # the stable per-user folder, not into the throwaway temp dir.
+        return _stable_app_dir()
     return app_root()
 
 
-def save_data_root(p: Path) -> None:
+def save_data_root(p: Path) -> bool:
+    """Persist data_dir next to the exe. False = choice will NOT survive
+    a restart (e.g. read-only exe folder) — callers must warn the user."""
     try:
-        _config_path().write_text(
-            json.dumps({"data_dir": str(p)}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+        cfg_path = _config_path()
+        cfg = {}
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            cfg = {}
+        cfg["data_dir"] = str(Path(p).expanduser())
+        tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(cfg_path))
+        return True
+    except Exception as exc:
+        print("[config] не удалось сохранить data_dir: %s" % exc, file=sys.stderr)
+        return False
 
 
 def exe_cmd() -> list:
@@ -154,11 +211,31 @@ class SkinApp(tk.Tk):
         self.minecraft_name = None
 
         self._build_ui()
+        if _looks_like_temp_dir(self.root_path):
+            self.after(300, lambda: messagebox.showwarning(
+                APP_NAME,
+                "Приложение запущено из временной папки архиватора:\n%s\n\n"
+                "Распакуй архив в обычную папку (например, C:\\MinecraftSkinAI) "
+                "и запускай exe оттуда. Иначе папка загрузки и скачанные файлы "
+                "будут теряться при каждом запуске." % self.root_path))
         self._refresh_storage_async()
         self._refresh_free_label()
         self.after(80, self._poll_queue)
         threading.Thread(target=self._startup_checks, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _skins_dir(self) -> Path:
+        """Where generated skins are saved: next to the exe normally,
+        or in the stable app dir when running from a temp folder."""
+        if _is_temp_root():
+            d = _stable_app_dir() / "skins"
+        else:
+            d = self.root_path / "skins"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return d
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -272,7 +349,10 @@ class SkinApp(tk.Tk):
         row_dir = ttk.Frame(box_clean)
         row_dir.pack(fill="x", padx=8, pady=(0, 4))
         self.data_dir_var = tk.StringVar(value=str(self.data_root))
-        ttk.Entry(row_dir, textvariable=self.data_dir_var).pack(side="left", fill="x", expand=True)
+        self.data_dir_entry = ttk.Entry(row_dir, textvariable=self.data_dir_var)
+        self.data_dir_entry.pack(side="left", fill="x", expand=True)
+        self.data_dir_entry.bind("<Return>", lambda e: self._on_data_dir_typed())
+        self.data_dir_entry.bind("<FocusOut>", lambda e: self._on_data_dir_typed())
         self.dir_btn = ttk.Button(row_dir, text="Выбрать…", command=self._on_choose_data_dir)
         self.dir_btn.pack(side="left", padx=(6, 0))
         self.free_var = tk.StringVar(value="")
@@ -483,6 +563,8 @@ class SkinApp(tk.Tk):
         from downloader import ensure_model, ensure_runtime, model_ready, pylibs_dir, runtime_ready
 
         root = self.data_root
+        print("[startup] exe_dir=%s data_root=%s config=%s temp_root=%s"
+              % (self.root_path, root, _config_path(), _is_temp_root()), file=sys.stderr)
         pylibs = pylibs_dir(root)
 
         if not runtime_ready(root):
@@ -572,9 +654,9 @@ class SkinApp(tk.Tk):
             self.storage_var.set("Скачанные файлы удалены — место на диске освобождено")
             self.gen_btn.state(["disabled"])
             self.status_var.set("Готово: Python и модель удалены. Перезапусти приложение — при следующем запуске всё скачается заново.")
-        elif kind == "dir_changed":
-            new_str, moved = payload
-            self._after_dir_changed(new_str, moved)
+        elif kind == "dir_moved":
+            new_str, moved, errors = payload
+            self._after_dir_moved(new_str, moved, errors)
         elif kind == "dir_error":
             self.dir_btn.state(["!disabled"])
             self.gen_btn.state(["!disabled"])
@@ -615,7 +697,7 @@ class SkinApp(tk.Tk):
 
         from downloader import model_dir, pylibs_dir
 
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         # clear previous run files
         for f in outdir.glob("skin_*.png"):
@@ -912,7 +994,33 @@ class SkinApp(tk.Tk):
         )
         if not chosen:
             return
-        new_root = Path(chosen)
+        self._apply_data_dir(Path(chosen))
+
+    def _on_data_dir_typed(self):
+        """User typed/pasted a path into the entry by hand."""
+        if getattr(self, "_applying_dir", False):
+            return
+        raw = self.data_dir_var.get().strip().strip('"')
+        if not raw:
+            self.data_dir_var.set(str(self.data_root))
+            return
+        cand = Path(raw).expanduser()
+        if not cand.is_absolute():
+            cand = (self.root_path / cand)
+        try:
+            if cand.resolve() == self.data_root.resolve():
+                self.data_dir_var.set(str(self.data_root))
+                return
+        except Exception:
+            pass
+        self._apply_data_dir(cand)
+
+    def _apply_data_dir(self, new_root: Path):
+        """Save the new downloads folder FIRST (so the choice survives
+        even if the ~7 GB move is interrupted), then move files in bg."""
+        if self.busy:
+            messagebox.showwarning(APP_NAME, "Дождись окончания генерации или нажми «Остановить».")
+            return
         try:
             if new_root.resolve() == self.data_root.resolve():
                 return
@@ -925,15 +1033,40 @@ class SkinApp(tk.Tk):
                 APP_NAME,
                 "На выбранном диске может не хватить места.\n%s\n\nВсё равно выбрать эту папку?" % free_txt,
             ):
+                self.data_dir_var.set(str(self.data_root))
                 return
-        self.status_var.set("Переношу скачанные файлы в новую папку (если они уже есть)…")
-        self.gen_btn.state(["disabled"])
-        self.dir_btn.state(["disabled"])
-        threading.Thread(target=self._migrate_data_thread, args=(new_root,), daemon=True).start()
-
-    def _migrate_data_thread(self, new_root: Path):
+        try:
+            new_root.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            self.data_dir_var.set(str(self.data_root))
+            messagebox.showerror(APP_NAME, "Не удалось создать папку %s:\n%s" % (new_root, exc))
+            return
+        # 1) Persist immediately — the folder choice is now durable.
+        if not save_data_root(new_root):
+            self.data_dir_var.set(str(self.data_root))
+            messagebox.showerror(
+                APP_NAME,
+                "Не удалось сохранить выбор папки рядом с exe.\n\n"
+                "Папка с программой, похоже, защищена от записи. "
+                "Перемести exe в обычную папку (например, C:\\MinecraftSkinAI) "
+                "и попробуй ещё раз.")
+            return
         old_root = self.data_root
+        self.data_root = new_root
+        self._applying_dir = True
+        self.data_dir_var.set(str(new_root))
+        self._applying_dir = False
+        self._refresh_free_label()
+        self._refresh_storage_async()
+        # 2) Move already-downloaded files in the background (best effort).
+        self.status_var.set("Папка загрузки: %s. Переношу скачанные файлы в фоне…" % new_root)
+        self.dir_btn.state(["disabled"])
+        threading.Thread(target=self._migrate_data_thread,
+                         args=(old_root, new_root), daemon=True).start()
+
+    def _migrate_data_thread(self, old_root: Path, new_root: Path):
         moved = []
+        errors = []
         try:
             new_root.mkdir(parents=True, exist_ok=True)
             for sub in ("runtime", "model"):
@@ -942,37 +1075,37 @@ class SkinApp(tk.Tk):
                 if not src.exists():
                     continue
                 if dst.exists():
-                    continue  # already present there; keep both, startup will use new one
-                shutil.move(str(src), str(dst))
-                moved.append(sub)
+                    continue  # already present there; startup will use new one
+                try:
+                    shutil.move(str(src), str(dst))
+                    moved.append(sub)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append("%s: %s" % (sub, exc))
         except Exception as exc:  # noqa: BLE001
-            self.q.put(("dir_error", "Не удалось перенести файлы: %s\nПапка загрузки не изменена." % exc))
-            return
-        self.data_root = new_root
-        save_data_root(new_root)
-        self.q.put(("dir_changed", (str(new_root), moved)))
+            errors.append(str(exc))
+        self.q.put(("dir_moved", (str(new_root), moved, errors)))
 
-    def _after_dir_changed(self, new_str, moved):
-        self.data_dir_var.set(new_str)
-        self._refresh_free_label()
+    def _after_dir_moved(self, new_str, moved, errors):
         self.dir_btn.state(["!disabled"])
         self._refresh_storage_async()
-        if moved:
-            self.status_var.set("Готово: файлы перенесены в %s. Перезапусти приложение, чтобы продолжить." % new_str)
+        if errors:
+            self.status_var.set("Папка загрузки изменена на %s (часть файлов не перенеслась — скачается заново)." % new_str)
+            messagebox.showwarning(
+                APP_NAME,
+                "Папка загрузки теперь: %s\n\nНе удалось перенести: %s\n"
+                "Эти файлы приложение скачает заново при следующем запуске." % (new_str, "; ".join(errors)))
+        elif moved:
+            self.status_var.set("Готово: файлы перенесены в %s." % new_str)
             messagebox.showinfo(
                 APP_NAME,
-                "Папка загрузки изменена на:\n%s\n\nПеренесено: %s.\n\n"
-                "Нажми «OK» и перезапусти приложение — оно продолжит работу уже с новым диском, без повторного скачивания."
-                % (new_str, ", ".join(moved)),
-            )
+                "Папка загрузки изменена на:\n%s\n\nПеренесено: %s.\n"
+                "Можно продолжать работу без перезапуска." % (new_str, ", ".join(moved)))
         else:
-            self.status_var.set("Папка загрузки: %s. Перезапусти приложение." % new_str)
+            self.status_var.set("Папка загрузки: %s" % new_str)
             messagebox.showinfo(
                 APP_NAME,
-                "Папка загрузки изменена на:\n%s\n\nПерезапусти приложение — при первом запуске файлы скачаются уже в новую папку."
-                % new_str,
-            )
-
+                "Папка загрузки изменена на:\n%s\n\nФайлов для переноса не было — "
+                "при первом запуске всё скачается уже сюда." % new_str)
 
     # --------------------------------------------------- edit existing skin
     def _edit_load_skin(self, path):
@@ -1107,7 +1240,7 @@ class SkinApp(tk.Tk):
                 return
             self._on_edit_all()
         from downloader import model_dir, pylibs_dir
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         mask_path = outdir / "edit_mask.png"
         try:
@@ -1206,7 +1339,7 @@ class SkinApp(tk.Tk):
         from PIL import Image, ImageTk
         from skinlib import render_front_preview
 
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         # result_ prefix: next generation only deletes skin_*.png / gen_*.png,
@@ -1352,7 +1485,7 @@ class SkinApp(tk.Tk):
         from downloader import model_dir, pylibs_dir
         from skinlib import overlay_neural_mask, merge_neural_mask
 
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         src_path = outdir / ("finish_src_%s.png" % stamp)
@@ -1420,7 +1553,7 @@ class SkinApp(tk.Tk):
         self._spawn_worker()
 
     def _on_open_folder(self):
-        folder = self.root_path / "skins"
+        folder = self._skins_dir()
         folder.mkdir(parents=True, exist_ok=True)
         try:
             os.startfile(str(folder))  # Windows
@@ -1449,7 +1582,7 @@ class SkinApp(tk.Tk):
         if skin is None:
             messagebox.showwarning(APP_NAME, "Сначала сгенерируй скин или загрузи PNG в редакторе выше — он станет основным.")
             return
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         p = outdir / ("style_main_%s.png" % time.strftime("%Y%m%d_%H%M%S"))
         skin.convert("RGBA").save(p)
@@ -1636,7 +1769,7 @@ class SkinApp(tk.Tk):
         from downloader import model_dir, pylibs_dir
         from skinlib import style_merge_adapt_mask
         from PIL import Image as _Im
-        outdir = self.root_path / "skins"
+        outdir = self._skins_dir()
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         src_path = outdir / ("style_src_%s.png" % stamp)
